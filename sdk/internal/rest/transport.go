@@ -242,34 +242,6 @@ func (t *Transport) PatchOrderEncrypted(ctx context.Context, bearer, orderID str
 	return t.doJSON(ctx, http.MethodPatch, "/api/v1/orders/"+url.PathEscape(orderID), bearer, body, nil)
 }
 
-// GetOrder issues `GET /api/v1/orders/{order_id}`.
-func (t *Transport) GetOrder(ctx context.Context, bearer, orderID string) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodGet, "/api/v1/orders/"+url.PathEscape(orderID), bearer, nil, nil)
-}
-
-// GetOrderByClientOrderID issues `GET /api/v1/orders?client_order_id=`.
-func (t *Transport) GetOrderByClientOrderID(ctx context.Context, bearer, clientOrderID string) (map[string]any, error) {
-	q := url.Values{}
-	q.Set("client_order_id", clientOrderID)
-	return t.doJSON(ctx, http.MethodGet, "/api/v1/orders", bearer, nil, q)
-}
-
-// RegisterClientOrderMapping pushes the `(coid, order_id, correlation_id)`
-// mapping the SDK learned post-decrypt back to the edge so future coid
-// lookups resolve. correlationID is the place-header u128 as a non-zero
-// decimal string; the edge rejects the mapping without it.
-func (t *Transport) RegisterClientOrderMapping(ctx context.Context, bearer, clientOrderID, orderID, correlationID string) (map[string]any, error) {
-	correlationID = strings.TrimSpace(correlationID)
-	if correlationID == "" || correlationID == "0" {
-		return nil, errors.New("correlation_id required (non-zero decimal from place header)")
-	}
-	return t.doJSON(ctx, http.MethodPost, "/api/v1/orders/_register_coid", bearer, map[string]any{
-		"client_order_id": clientOrderID,
-		"order_id":        orderID,
-		"correlation_id":  correlationID,
-	}, nil)
-}
-
 // RevokeToken issues `POST /api/v1/auth/token/revoke`. Best-effort: errors
 // are typically silenced by callers.
 func (t *Transport) RevokeToken(ctx context.Context, bearer string) (map[string]any, error) {

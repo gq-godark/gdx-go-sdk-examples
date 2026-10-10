@@ -2,9 +2,9 @@
 //
 // Place a post-only limit sell at least 500 above the live mark, wait, then
 // cancel that order. Connect mints a REST access token and uses that token
-// for the WebSocket login. Prices and sizes are strings. ClientOrderID, if
-// set, is registered only after this place succeeds and only when
-// POST /orders/_register_coid returns HTTP 200.
+// for the WebSocket login. Prices and sizes are strings. A bot-generated
+// ClientOrderID is sealed inside the place. A second session queries that
+// id before any retry, then this session cancels the venue order id.
 //
 // Prices and sizes are decimal strings only (not float64). The limit is
 // formatted from the live mark (or GDX_LIVE_PRICE / GODARK_E2E_PRICE when
@@ -93,7 +93,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	code := run(ctx, client, sellPx, mark)
+	code := run(ctx, client, cfg, sellPx, mark)
 	if err := client.Disconnect(); err != nil && code == 0 {
 		fmt.Fprintf(os.Stderr, "disconnect: %v\n", err)
 		code = 1
@@ -103,7 +103,7 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, client *godark.GodarkClient, sellPx string, mark float64) int {
+func run(ctx context.Context, client *godark.GodarkClient, cfg godark.ClientConfig, sellPx string, mark float64) int {
 	fmt.Printf("Connected as account %s\n", client.Account())
 	fmt.Printf("live mark=%.4f  post-only sell=%s qty=%s\n", mark, sellPx, envloader.DemoQuantity)
 
@@ -113,19 +113,40 @@ func run(ctx context.Context, client *godark.GodarkClient, sellPx string, mark f
 		return 1
 	}
 
+	clientOrderID := fmt.Sprintf("bot-%d", time.Now().UnixNano())
 	ack, err := client.PlaceOrder(ctx, godark.PlaceOrderRequest{
-		Symbol:    symbol,
-		Side:      godark.SideSell,
-		OrderType: godark.OrderTypeLimit,
-		Price:     sellPx,
-		Quantity:  envloader.DemoQuantity,
-		Options:   godark.PlaceOrderOptions{PostOnly: true},
+		Symbol:        symbol,
+		Side:          godark.SideSell,
+		OrderType:     godark.OrderTypeLimit,
+		Price:         sellPx,
+		Quantity:      envloader.DemoQuantity,
+		ClientOrderID: clientOrderID,
+		Options:       godark.PlaceOrderOptions{PostOnly: true},
 	})
 	if err != nil {
 		envloader.PrintOrderError("PlaceOrder", err)
 		return 1
 	}
 	fmt.Printf("Place OK -- order_id=%s (post-only limit SELL @ %s)\n", ack.OrderID, sellPx)
+	recovered, err := godark.NewClient(cfg)
+	if err != nil {
+		envloader.PrintOrderError("recover client", err)
+		_, _ = client.CancelOrder(ctx, ack.OrderID, symbol)
+		return 1
+	}
+	if err := recovered.Connect(ctx); err != nil {
+		envloader.PrintOrderError("recover connect", err)
+		_, _ = client.CancelOrder(ctx, ack.OrderID, symbol)
+		return 1
+	}
+	row, err := recovered.GetOrderByClientID(ctx, clientOrderID)
+	_ = recovered.Disconnect()
+	if err != nil || row.OrderID != ack.OrderID {
+		envloader.PrintOrderError("GetOrderByClientID", err)
+		_, _ = client.CancelOrder(ctx, ack.OrderID, symbol)
+		return 1
+	}
+	fmt.Printf("recovered order_id=%s via client_order_id=%s\n", row.OrderID, clientOrderID)
 	placedAt := time.Now()
 
 	if wait := cancelWait - time.Since(placedAt); wait > 0 {

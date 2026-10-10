@@ -1,5 +1,7 @@
 package godark
 
+import "errors"
+
 // Error hierarchy mirrors python / rust / js. All concrete error types embed
 // baseError so callers can type-assert via errors.As with a specific subtype:
 //
@@ -86,4 +88,50 @@ type TimeoutError struct{ baseError }
 
 func newTimeoutError(msg string) *TimeoutError {
 	return &TimeoutError{baseError{Kind: "TimeoutError", Message: msg}}
+}
+
+// OrderNotFoundError is the single not-found result for an unknown order and
+// for an order owned by another account. Those cases are not distinguished.
+// After an unknown place outcome, this error means the client id is absent
+// and PlaceOrder may be retried with the same id.
+type OrderNotFoundError struct{ baseError }
+
+func newOrderNotFoundError() *OrderNotFoundError {
+	return &OrderNotFoundError{baseError{
+		Kind:    "OrderNotFoundError",
+		Message: "order not found",
+	}}
+}
+
+// UnknownOutcomeError means a place did not receive a definitive ack and a
+// follow-up Get Order failed. The place is not retried.
+type UnknownOutcomeError struct {
+	baseError
+	Query error
+}
+
+func newUnknownOutcomeError(clientOrderID string, query error) *UnknownOutcomeError {
+	msg := "place outcome unknown for client_order_id " + clientOrderID + "; Get Order failed"
+	if query != nil {
+		msg += ": " + query.Error()
+	}
+	return &UnknownOutcomeError{
+		baseError: baseError{Kind: "UnknownOutcomeError", Message: msg},
+		Query:     query,
+	}
+}
+
+func (e *UnknownOutcomeError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Query
+}
+
+// PlaceMayRetry reports whether a failed place confirmed that the client
+// order id is absent, so the caller may PlaceOrder again with the same id.
+// UnknownOutcomeError is not retryable.
+func PlaceMayRetry(err error) bool {
+	var nf *OrderNotFoundError
+	return errors.As(err, &nf)
 }

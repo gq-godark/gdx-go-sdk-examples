@@ -237,7 +237,6 @@ type GodarkClient struct {
 	accountID      string
 	loginSessionID string
 	tokenExpiresAt string
-	cancelOnDisc   bool
 	connected      bool
 
 	// per-stream queues + callbacks
@@ -419,8 +418,9 @@ func (c *GodarkClient) Account() string {
 	return c.account
 }
 
-// AccountID, LoginSessionID, TokenExpiresAt, CancelOnDisconnect expose
-// optional auth-response fields the edge may have populated.
+// AccountID, LoginSessionID, and TokenExpiresAt expose optional
+// auth-response fields the edge may have populated. Disconnect does not
+// cancel resting orders.
 func (c *GodarkClient) AccountID() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -435,11 +435,6 @@ func (c *GodarkClient) TokenExpiresAt() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.tokenExpiresAt
-}
-func (c *GodarkClient) CancelOnDisconnect() bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.cancelOnDisc
 }
 
 // IsConnected reports whether the client completed Connect successfully.
@@ -514,9 +509,6 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 	c.accountID = stringValue(auth["account_id"])
 	c.loginSessionID = stringValue(auth["session_id"])
 	c.tokenExpiresAt = stringValue(auth["token_expires_at"])
-	if v, ok := auth["cancel_on_disconnect"].(bool); ok {
-		c.cancelOnDisc = v
-	}
 	c.mu.Unlock()
 
 	connID := coerceUint64(auth["conn_id"])
@@ -580,11 +572,9 @@ type PlaceOrderRequest struct {
 	// Ack returns on the sequencer fast ack; Book waits for a definitive
 	// order update and returns OrderError on REJECTED.
 	Confirmation PlaceOrderConfirmation
-	// ClientOrderID is registered with the edge after this WebSocket place
-	// succeeds. The edge arms place correlation only on the WebSocket path,
-	// so the same id on a REST place is not registered. Registration is
-	// stored only when POST /orders/_register_coid returns HTTP 200; a 400
-	// is returned with the order ack and is not cached locally.
+	// ClientOrderID is sealed inside PlaceOrderInput. The sequencer maps
+	// (account, client_order_id) to the venue order id. A second live place
+	// with the same pair returns the original order. Empty omits the field.
 	ClientOrderID string
 }
 
@@ -628,6 +618,7 @@ func (c *GodarkClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*
 		return nil, err
 	}
 
+	clientOrderID := placeClientOrderID(req, "")
 	plaintext, err := BuildPlaceOrderRequest(
 		uint64(symbolID),
 		req.Side, req.OrderType,
@@ -639,7 +630,7 @@ func (c *GodarkClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*
 		req.MinFillSize,
 		req.ExpiryTime,
 		corrID,
-		req.Options,
+		withPlaceClientOrderID(req.Options, clientOrderID),
 		decimals,
 	)
 	if err != nil {
@@ -653,7 +644,7 @@ func (c *GodarkClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*
 	ack, err := c.sendEncryptedOrder(ctx, "place", uint64(symbolID), plaintext, corrID)
 	if err != nil {
 		c.cancelPlaceOutcomeWaiter(waiter)
-		return nil, err
+		return recoverUnknownPlace(ctx, clientOrderID, err, c.GetOrderByClientID)
 	}
 	if waiter != nil {
 		update, waitErr := c.awaitPlaceOutcome(ctx, ack.OrderID, waiter)
@@ -668,36 +659,7 @@ func (c *GodarkClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*
 			return nil, MakeOrderErrorFromJSON(update.Msg, update.RejectReason)
 		}
 	}
-	if err := c.registerPlacedClientOrder(ctx, req.ClientOrderID, ack, corrID); err != nil {
-		return ack, err
-	}
 	return ack, nil
-}
-
-// registerPlacedClientOrder binds clientOrderID to the sequencer order id
-// on the edge. The correlation is the WebSocket place header (decimal u128).
-// The edge stores the mapping only for a correlation armed by that place.
-// A non-200 response is returned; nothing is treated as registered until
-// POST /orders/_register_coid succeeds.
-func (c *GodarkClient) registerPlacedClientOrder(ctx context.Context, clientOrderID string, ack *OrderAck, corrID []byte) error {
-	clientOrderID = strings.TrimSpace(clientOrderID)
-	if clientOrderID == "" {
-		return nil
-	}
-	if ack == nil || !ack.Success || ack.OrderID == "" {
-		return fmt.Errorf("client_order_id %q not registered: place did not return an order id", clientOrderID)
-	}
-	c.mu.RLock()
-	bearer := c.authToken
-	c.mu.RUnlock()
-	if bearer == "" {
-		return fmt.Errorf("placed %s; client_order_id registration failed: not connected", ack.OrderID)
-	}
-	tr := rest.New(restOriginFromEdgeURL(c.baseURL), c.httpClient)
-	if _, err := tr.RegisterClientOrderMapping(ctx, bearer, clientOrderID, ack.OrderID, decimalCorrelationID(corrID)); err != nil {
-		return fmt.Errorf("placed %s; client_order_id registration failed: %w", ack.OrderID, err)
-	}
-	return nil
 }
 
 // CancelOrder sends an encrypted cancel command and waits for its ack.
@@ -717,12 +679,95 @@ func (c *GodarkClient) CancelOrder(ctx context.Context, orderID string, symbol s
 	if err != nil {
 		return nil, fmt.Errorf("CancelOrder: invalid order_id %q: %w", orderID, err)
 	}
-	corrID := newCorrelationID()
-	plaintext, err := BuildCancelOrderRequest(oid, c.accountBytes(), uint64(symbolID), corrID)
+	return c.cancelOrderID(ctx, oid, uint64(symbolID))
+}
+
+// CancelOrderByClientID loads the private order by client id, then cancels
+// the venue order id from that row.
+func (c *GodarkClient) CancelOrderByClientID(ctx context.Context, clientOrderID, symbol string) (*OrderAck, error) {
+	row, err := c.GetOrderByClientID(ctx, clientOrderID)
 	if err != nil {
 		return nil, err
 	}
-	return c.sendEncryptedOrder(ctx, "cancel", uint64(symbolID), plaintext, corrID)
+	symbolID, err := cancelSymbolID(symbol, row.SymbolID, c.resolveSymbol)
+	if err != nil {
+		return nil, err
+	}
+	oid, err := strconv.ParseUint(row.OrderID, 10, 64)
+	if err != nil || oid == 0 {
+		return nil, newOrderNotFoundError()
+	}
+	return c.cancelOrderID(ctx, oid, symbolID)
+}
+
+func (c *GodarkClient) cancelOrderID(ctx context.Context, orderID, symbolID uint64) (*OrderAck, error) {
+	if err := c.ensureReady(); err != nil {
+		return nil, err
+	}
+	corrID := newCorrelationID()
+	plaintext, err := BuildCancelOrderRequest(orderID, c.accountBytes(), symbolID, corrID)
+	if err != nil {
+		return nil, err
+	}
+	return c.sendEncryptedOrder(ctx, "cancel", symbolID, plaintext, corrID)
+}
+
+// GetOrder decrypts a private Get Order reply for a venue order id.
+func (c *GodarkClient) GetOrder(ctx context.Context, orderID string) (*OrderRow, error) {
+	oid, err := strconv.ParseUint(strings.TrimSpace(orderID), 10, 64)
+	if err != nil || oid == 0 {
+		return nil, fmt.Errorf("GetOrder: order_id must be a non-zero decimal")
+	}
+	return c.queryOrder(ctx, oid, "")
+}
+
+// GetOrderByClientID decrypts Get Order with client_order_id set and order_id unset.
+func (c *GodarkClient) GetOrderByClientID(ctx context.Context, clientOrderID string) (*OrderRow, error) {
+	clientOrderID = strings.TrimSpace(clientOrderID)
+	if clientOrderID == "" {
+		return nil, errors.New("GetOrderByClientID: client_order_id is required")
+	}
+	return c.queryOrder(ctx, 0, clientOrderID)
+}
+
+func (c *GodarkClient) queryOrder(ctx context.Context, orderID uint64, clientOrderID string) (*OrderRow, error) {
+	if err := c.ensureReady(); err != nil {
+		return nil, err
+	}
+	corrID := newCorrelationID()
+	plaintext, err := BuildGetOrderRequest(c.accountBytes(), corrID, orderID, clientOrderID)
+	if err != nil {
+		return nil, err
+	}
+	symbolID := tradingHeaderSymbolID(c.symbolMap)
+	resp, err := c.sendEncryptedCommand(ctx, "get_order", symbolID, plaintext, corrID)
+	if err != nil {
+		return nil, classifyGetOrderErr(err)
+	}
+	return c.parseGetOrderResponse(resp)
+}
+
+func (c *GodarkClient) parseGetOrderResponse(msg transport.Message) (*OrderRow, error) {
+	if t, _ := msg["type"].(string); t == "error" || t == "ack" {
+		_, err := c.parseOrderResponse(msg)
+		if err != nil {
+			return nil, classifyGetOrderErr(err)
+		}
+		return nil, newOrderError("expected get_order reply", "")
+	}
+	pt, err := c.decryptCommandPlaintext(msg, "get_order")
+	if err != nil {
+		return nil, classifyGetOrderErr(err)
+	}
+	mt, _ := msg["message_type"].(string)
+	if mt == "" {
+		mt = "get_order"
+	}
+	row, err := ParsePrivateGetOrder(mt, pt)
+	if err != nil {
+		return nil, classifyGetOrderErr(err)
+	}
+	return row, nil
 }
 
 // ModifyOrder sends an encrypted modify command and waits for its ack.
@@ -1755,7 +1800,7 @@ func (c *GodarkClient) dispatchEncryptedPush(msg transport.Message) {
 	messageType, _ := msg["message_type"].(string)
 
 	switch messageType {
-	case "ack", "mass_quote_ack", "batch_cancel_ack", "batch_modify_ack", "cancel_all_ack", "close_all_ack", "reverse_ack", "tpsl_ack":
+	case "ack", "get_order", "mass_quote_ack", "batch_cancel_ack", "batch_modify_ack", "cancel_all_ack", "close_all_ack", "reverse_ack", "tpsl_ack":
 		aad, err := BuildResponseHeaderAADWithConn(
 			c.accountBytes(), messageType, uint32(len(ct)), nonce, fencingEpoch,
 			correlationIDFromWire(msg["correlation_id"]), coerceUint64(msg["session_seq"]), c.messageConnID(msg),

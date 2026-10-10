@@ -73,9 +73,7 @@ batch-modify/TP-SL (including `QuoteNotional`, min fill, and trigger) are
 shopspring/decimal; `NormalizeDecimal` validates against instrument
 `price_decimals` / `quantity_decimals`. `SlippageBps` is only for `MARKET`
 and `STOP_MARKET`; omit it (nil) to use the venue max walk cap. `PEG` is
-incompatible with post-only. `ClientOrderID` is registered only after a
-successful WebSocket place, and only an HTTP 200 from
-`POST /orders/_register_coid` counts. REST place does not register it.
+incompatible with post-only. A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. Query by that id before retrying an unknown place, then cancel the venue order id. Disconnect does not cancel resting orders.
 See `bundle/SDK_REFERENCE.md` for recipient-facing trading-command examples.
 
 Current `gdx-core` encrypted wire identity is the authenticated 32-byte Solana

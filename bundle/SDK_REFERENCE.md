@@ -87,11 +87,7 @@ the returned `access_token` as the WebSocket login token.
 The REST client supports place / modify / cancel, mass-quote, batch cancel /
 modify, leverage updates, encrypted open-order / position / account snapshots,
 authenticated order / profile / balance / leverage reads, and public
-funding-rate / open-interest / volume reads. REST place does not register a
-client-order id: the edge arms that correlation only for a WebSocket place.
-Setting `ClientOrderID` on `PlaceOrderRestRequest` returns an error. After a
-successful WebSocket place, the SDK calls `POST /orders/_register_coid` and
-treats the id as registered only when that call returns HTTP 200.
+funding-rate / open-interest / volume reads. A client-order id is sealed inside the encrypted place on both WebSocket and REST. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. Query by that id before retrying an unknown place.
 
 REST has no private push streams, subscriptions, automatic reconnect, or
 persistent HPKE session. Use `GodarkClient` for live private updates and
@@ -156,8 +152,7 @@ format locally; the SDK has no float→string helper on the trading path.
 `StopLossPrice`, `SlippageBps`, and `QuoteNotional`. `SlippageBps` is accepted
 only on `MARKET` and `STOP_MARKET`. Omit it (nil) to use the venue max walk
 cap. `PEG` (`PegOffsetBps`) is incompatible with post-only. Set
-`ClientOrderID` only on the WebSocket place; registration runs after that
-place succeeds and counts only on HTTP 200 from `POST /orders/_register_coid`.
+`ClientOrderID` on the encrypted place. The sequencer owns the live mapping. Query by that id before retrying an unknown place, then cancel the venue order id.
 
 Encrypted headers, HPKE info, command bodies, and private pushes use the
 32-byte Solana account returned by login. `ClientConfig.Account` /

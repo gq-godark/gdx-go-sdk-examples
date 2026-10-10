@@ -269,6 +269,9 @@ func BuildPlaceOrderRequest(
 	if options.SlippageBps != nil {
 		place.SlippageBps = options.SlippageBps
 	}
+	if id := strings.TrimSpace(options.ClientOrderID); id != "" {
+		place.ClientOrderId = &id
+	}
 
 	return proto.Marshal(place)
 }
@@ -431,6 +434,180 @@ func BuildGetAccountRequest(userUUID, correlationID []byte) ([]byte, error) {
 		CorrelationId: correlationIDBodyBytes(correlationID),
 	}
 	return proto.Marshal(inner)
+}
+
+// BuildGetOrderRequest serializes a bare GetOrderRequest. Exactly one of
+// orderID (non-zero) or clientOrderID selects the order.
+func BuildGetOrderRequest(userUUID, correlationID []byte, orderID uint64, clientOrderID string) ([]byte, error) {
+	clientOrderID = strings.TrimSpace(clientOrderID)
+	hasID := orderID != 0
+	hasClient := clientOrderID != ""
+	if hasID == hasClient {
+		return nil, fmt.Errorf("get order requires exactly one of order_id or client_order_id")
+	}
+	inner := &sequencerpb.GetOrderRequest{
+		Account:       userUUID,
+		OrderId:       orderID,
+		CorrelationId: correlationIDBodyBytes(correlationID),
+	}
+	if hasClient {
+		inner.OrderId = 0
+		inner.ClientOrderId = &clientOrderID
+	}
+	return proto.Marshal(inner)
+}
+
+// ParsePrivateGetOrder decodes a decrypted Get Order body. messageType is the
+// response header discriminant (`get_order` or `ack`). An ack with
+// ORDER_NOT_FOUND and a reply with no row are the same not-found error.
+func ParsePrivateGetOrder(messageType string, plaintext []byte) (*OrderRow, error) {
+	mt := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(messageType)), "-", "_")
+	switch mt {
+	case "ack":
+		return nil, orderResultFromAckPlaintext(plaintext)
+	case "get_order":
+		return orderRowFromGetOrderReply(plaintext)
+	default:
+		return nil, newOrderError(fmt.Sprintf("expected get_order reply, got %q", messageType), "")
+	}
+}
+
+func orderRowFromGetOrderReply(plaintext []byte) (*OrderRow, error) {
+	var reply sequencerpb.GetOrderReply
+	if err := proto.Unmarshal(plaintext, &reply); err != nil {
+		return nil, err
+	}
+	row := reply.GetOrder()
+	if row == nil || row.GetOrderId() == 0 {
+		return nil, newOrderNotFoundError()
+	}
+	return orderRowFromProto(row), nil
+}
+
+func orderResultFromAckPlaintext(plaintext []byte) error {
+	var msg sequencerpb.AckMessage
+	if err := proto.Unmarshal(plaintext, &msg); err != nil {
+		return err
+	}
+	ack := nodeAckFromProto(&msg)
+	if ack.Success && ack.ErrorCode == nil {
+		return newOrderError("expected get_order reply", "")
+	}
+	if ack.ErrorCode != nil && *ack.ErrorCode == uint32(commonpb.OrderErrorCode_ORDER_ERROR_CODE_ORDER_NOT_FOUND) {
+		return newOrderNotFoundError()
+	}
+	if ack.ErrorCode != nil {
+		code := int32(*ack.ErrorCode)
+		return MakeOrderErrorFromCode(&code, ack.RejectText)
+	}
+	return MakeOrderErrorFromJSON(ack.RejectText, "")
+}
+
+func orderRowFromProto(row *sequencerpb.OrderRow) *OrderRow {
+	out := &OrderRow{
+		OrderID:       fmt.Sprintf("%d", row.GetOrderId()),
+		SymbolID:      int64(row.GetSymbolId()),
+		Price:         row.GetPrice(),
+		Quantity:      row.GetQuantity(),
+		FilledQty:     row.GetFilledQty(),
+		RemainingQty:  row.GetRemainingQty(),
+		Leverage:      int32(row.GetLeverage()),
+		Timestamp:     row.GetTimestamp(),
+		CorrelationID: correlationIDToUint64(row.GetCorrelationId()),
+		ReduceOnly:    row.GetReduceOnly(),
+		PostOnly:      row.GetPostOnly(),
+		ClientOrderID: row.GetClientOrderId(),
+	}
+	if side, ok := sideEnumFromProto(int32(row.GetSide())); ok {
+		out.Side = side
+	}
+	if ot, ok := orderTypeEnumFromProto(int32(row.GetOrderType())); ok {
+		out.OrderType = ot
+	}
+	if st, ok := orderStatusEnumFromProto(int32(row.GetOrderStatus())); ok {
+		out.Status = st
+	}
+	if tif, ok := timeInForceEnumFromProto(int32(row.GetTimeInForce())); ok {
+		out.TimeInForce = tif
+	}
+	if row.ExpiryTime != nil {
+		v := row.GetExpiryTime()
+		out.ExpiryTime = &v
+	}
+	if row.TakeProfit != nil {
+		out.TakeProfit = row.GetTakeProfit()
+	}
+	if row.StopLoss != nil {
+		out.StopLoss = row.GetStopLoss()
+	}
+	if row.TpslStatus != nil {
+		out.TpslStatus = tpslStatusName(row.GetTpslStatus())
+	}
+	if row.CloseReason != nil {
+		out.CloseReason = closeReasonName(row.GetCloseReason())
+	}
+	if row.PegOffsetBps != nil {
+		v := row.GetPegOffsetBps()
+		out.PegOffsetBps = &v
+	}
+	if row.TriggerPrice != nil {
+		out.TriggerPrice = row.GetTriggerPrice()
+	}
+	if row.AvgFillPrice != nil {
+		out.AvgFillPrice = row.GetAvgFillPrice()
+	}
+	if row.CancelReason != nil {
+		if reason, ok := cancelReasonEnumFromProto(int32(row.GetCancelReason())); ok {
+			out.CancelReason = reason
+		}
+	}
+	if row.RejectReasonCode != nil {
+		v := row.GetRejectReasonCode()
+		out.RejectReasonCode = &v
+	}
+	if row.RealizedPnl != nil {
+		out.RealizedPnl = row.GetRealizedPnl()
+	}
+	if row.TradingFee != nil {
+		out.TradingFee = row.GetTradingFee()
+	}
+	if row.TerminalTimestamp != nil {
+		v := row.GetTerminalTimestamp()
+		out.TerminalTimestamp = &v
+	}
+	return out
+}
+
+func tpslStatusName(v commonpb.TpslStatus) string {
+	switch v {
+	case commonpb.TpslStatus_TPSL_STATUS_PENDING:
+		return "PENDING"
+	case commonpb.TpslStatus_TPSL_STATUS_ACTIVE:
+		return "ACTIVE"
+	case commonpb.TpslStatus_TPSL_STATUS_TRIGGERED:
+		return "TRIGGERED"
+	case commonpb.TpslStatus_TPSL_STATUS_CANCELLED:
+		return "CANCELLED"
+	default:
+		return ""
+	}
+}
+
+func closeReasonName(v commonpb.CloseReason) string {
+	switch v {
+	case commonpb.CloseReason_CLOSE_REASON_MANUAL:
+		return "MANUAL"
+	case commonpb.CloseReason_CLOSE_REASON_TAKE_PROFIT:
+		return "TAKE_PROFIT"
+	case commonpb.CloseReason_CLOSE_REASON_STOP_LOSS:
+		return "STOP_LOSS"
+	case commonpb.CloseReason_CLOSE_REASON_ADL:
+		return "ADL"
+	case commonpb.CloseReason_CLOSE_REASON_LIQUIDATION:
+		return "LIQUIDATION"
+	default:
+		return ""
+	}
 }
 
 // BuildModifyOrderRequest serializes a bare ModifyOrderInput for the HPKE-sealed body.

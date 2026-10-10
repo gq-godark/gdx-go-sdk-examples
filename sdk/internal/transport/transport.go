@@ -1115,7 +1115,7 @@ func normalizeInboundMessage(msg Message) Message {
 			}
 			for _, k := range []string{
 				"account", "user_uuid", "account_id", "session_id",
-				"token_expires_at", "cancel_on_disconnect", "conn_id",
+				"token_expires_at", "conn_id",
 			} {
 				if v, ok := data[k]; ok {
 					out[k] = v

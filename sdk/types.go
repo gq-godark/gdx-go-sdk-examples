@@ -27,6 +27,9 @@ type PlaceOrderOptions struct {
 	ReduceOnly bool
 	PostOnly   bool
 	StpMode    StpMode
+	// ClientOrderID is sealed inside PlaceOrderInput. PlaceOrder copies
+	// PlaceOrderRequest.ClientOrderID here before building the body.
+	ClientOrderID string
 	// PegOffsetBps is signed bps vs Pyth mark for PEG orders.
 	PegOffsetBps *int32
 	// TriggerPrice is the mark trigger for STOP_MARKET / STOP_LIMIT orders.
@@ -211,6 +214,41 @@ type AccountMarginUpdate struct {
 	ServerTimestamp uint64
 	Account         *AccountMarginSummary
 	CorrelationID   uint64
+}
+
+// OrderRow is the private order returned by Get Order. Working, parked,
+// and retained terminal orders share this shape. Status comes from the
+// decrypted sequencer row.
+type OrderRow struct {
+	OrderID           string
+	SymbolID          int64
+	Side              Side
+	OrderType         OrderType
+	Price             string
+	Quantity          string
+	FilledQty         string
+	RemainingQty      string
+	Status            OrderStatus
+	TimeInForce       TimeInForce
+	Leverage          int32
+	Timestamp         uint64
+	CorrelationID     uint64
+	ExpiryTime        *uint64
+	ReduceOnly        bool
+	PostOnly          bool
+	TakeProfit        string
+	StopLoss          string
+	TpslStatus        string
+	CloseReason       string
+	PegOffsetBps      *int32
+	TriggerPrice      string
+	AvgFillPrice      string
+	CancelReason      CancelReason
+	RejectReasonCode  *uint32
+	RealizedPnl       string
+	TradingFee        string
+	TerminalTimestamp *uint64
+	ClientOrderID     string
 }
 
 // OpenOrderRow is one resting order within an OpenOrdersSnapshot.

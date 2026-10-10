@@ -101,9 +101,7 @@ returns an error on the subscribe waiter instead of waiting out the command
 timeout. There is no trades channel on `/ws/v1`.
 
 `Price`, `Quantity`, and the other price/size fields are Go `string` values.
-`ClientOrderID` is sent to `POST /orders/_register_coid` only after a
-successful WebSocket place, and only a HTTP 200 response counts as
-registered. A REST place does not register a client-order id.
+A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. If the place outcome is unknown, query Get Order by that client id before retrying, then cancel the returned venue order id. Disconnect does not cancel resting orders.
 
 ```go
 package main

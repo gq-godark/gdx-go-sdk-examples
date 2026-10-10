@@ -1,8 +1,7 @@
 // REST-only trader demo — auth + encrypted snapshots + place/modify/cancel.
 //
-// Prices and sizes are decimal strings only (not float64). Do not set
-// ClientOrderID: REST place does not register it. Registration happens only
-// after a successful WebSocket place, and only on HTTP 200.
+// Prices and sizes are decimal strings only (not float64). A ClientOrderID
+// is sealed inside the encrypted place. The sequencer owns the live mapping.
 //
 // The limit is a post-only buy at least 500 below the live mark, size 0.001.
 // GODARK_EDGE_URL / GDX_EDGE_URL (or the REST URL aliases) select the host.

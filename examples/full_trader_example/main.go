@@ -8,8 +8,8 @@
 //  4. Subscribe to the private order + position channels.
 //  5. Place, modify, and cancel orders. Prices and sizes are decimal strings.
 //     SlippageBps is only for MARKET and STOP_MARKET. PEG is incompatible
-//     with post-only. ClientOrderID is registered only after a successful
-//     WebSocket place and only when POST /orders/_register_coid returns 200.
+//     with post-only. ClientOrderID is sealed inside the encrypted place.
+//     The sequencer owns the live mapping. There is no _register_coid.
 //  6. Drain queued updates between actions.
 //  7. Print a session summary including per-stream counts.
 //  8. Clean disconnect.
