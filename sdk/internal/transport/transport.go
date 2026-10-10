@@ -507,6 +507,26 @@ func (t *Transport) SendSubscribe(ctx context.Context, channels []string, op str
 // Authenticate sends the login op and waits for the auth_result frame. Returns
 // the parsed auth_result Message (with `account`, `session_id`, etc.).
 func (t *Transport) Authenticate(ctx context.Context, apiKey string) (Message, error) {
+	return t.authenticatePayload(ctx, t.loginPayload(map[string]any{"token": apiKey}))
+}
+
+func (t *Transport) AuthenticateSigned(ctx context.Context, apiKey, passphrase string, timestampMs int64, signature string) (Message, error) {
+	return t.authenticatePayload(ctx, t.loginPayload(map[string]any{
+		"api_key":    apiKey,
+		"passphrase": passphrase,
+		"timestamp":  timestampMs,
+		"signature":  signature,
+	}))
+}
+
+func (t *Transport) loginPayload(args map[string]any) any {
+	if t.use {
+		return map[string]any{"id": newWireID(), "op": "login", "args": args}
+	}
+	return map[string]any{"type": "auth", "data": args}
+}
+
+func (t *Transport) authenticatePayload(ctx context.Context, payload any) (Message, error) {
 	result := make(chan Message, 1)
 	t.mu.Lock()
 	prev := t.handler.OnAuthResult
@@ -517,23 +537,11 @@ func (t *Transport) Authenticate(ctx context.Context, apiKey string) (Message, e
 		}
 	}
 	t.mu.Unlock()
-
 	defer func() {
 		t.mu.Lock()
 		t.handler.OnAuthResult = prev
 		t.mu.Unlock()
 	}()
-
-	var payload any
-	if t.use {
-		payload = map[string]any{
-			"id":   newWireID(),
-			"op":   "login",
-			"args": map[string]any{"token": apiKey},
-		}
-	} else {
-		payload = map[string]any{"type": "auth", "data": map[string]any{"token": apiKey}}
-	}
 	if err := t.SendJSON(ctx, payload); err != nil {
 		return nil, err
 	}
@@ -590,6 +598,20 @@ func (t *Transport) resolveLocked(msg Message) bool {
 			}
 		}
 	}
+	// Decimal and hex correlation ids normalize to the same key above. When
+	// they still miss (truncated JSON numbers, omitted id) and exactly one
+	// encrypted command is in flight, deliver to that waiter.
+	if len(t.byCorr) == 1 {
+		for _, ch := range t.byCorr {
+			t.forgetLocked(ch)
+			select {
+			case ch <- msg:
+				return true
+			default:
+				return true
+			}
+		}
+	}
 	if t.pending != nil {
 		select {
 		case t.pending <- msg:
@@ -624,9 +646,15 @@ func correlationKey(v any) string {
 	switch value := v.(type) {
 	case string:
 		s = value
+	case json.Number:
+		s = value.String()
 	case float64:
-		s = fmt.Sprintf("%.0f", value)
+		s = big.NewFloat(value).Text('f', 0)
 	case uint64:
+		s = fmt.Sprintf("%d", value)
+	case int64:
+		s = fmt.Sprintf("%d", value)
+	case int:
 		s = fmt.Sprintf("%d", value)
 	default:
 		return ""

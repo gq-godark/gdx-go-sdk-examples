@@ -163,6 +163,8 @@ func responseMessageTypeString(mt int32) string {
 		return "reverse_ack"
 	case 16:
 		return "tpsl_ack"
+	case 17:
+		return "get_order"
 	default:
 		return "unknown"
 	}

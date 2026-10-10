@@ -38,8 +38,8 @@ above is enumerated in `bundle/SDK_REFERENCE.md`.
   - **Trading WS endpoint**: `wss://api.godark-dex.com/ws/v1` (overridable
     via `GODARK_EDGE_URL` / `GDX_EDGE_URL`).
   - **REST root**: `https://api.godark-dex.com/api/v1` (auto-derived from
-    the WS host). Key-pair clients mint `POST /api/v1/auth/token` and the
-    WebSocket login uses that `access_token`.
+    the WS host). Key-pair WebSocket login signs the API key
+    (`api_key`, passphrase, timestamp, HMAC signature).
   - **Public `/ws/v1` channels**: `orders`, `positions`, `volume`,
     `open_interest`, `funding_rate`. No `trades` channel. An unknown channel
     fails the subscribe waiter immediately.

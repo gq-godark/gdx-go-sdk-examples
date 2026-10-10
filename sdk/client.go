@@ -2,6 +2,8 @@ package godark
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -468,16 +470,26 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 	// then falls back to the embedded symbol map and DefaultInstrumentDecimals.
 	_ = c.refreshInstruments(ctx)
 
-	loginToken, err := c.resolveLoginToken(ctx)
-	if err != nil {
-		return newAuthenticationError(err.Error())
-	}
-
 	if err := c.transport.Connect(ctx); err != nil {
 		return newConnectionError(err.Error())
 	}
 
-	auth, err := c.transport.Authenticate(ctx, loginToken)
+	var auth transport.Message
+	var err error
+	if c.apiKeyID != "" && c.apiSecret != "" && c.passphrase != "" {
+		ts := time.Now().UnixMilli()
+		sum := sha256.Sum256([]byte(c.apiSecret))
+		mac := hmac.New(sha256.New, sum[:])
+		_, _ = mac.Write([]byte(fmt.Sprintf("%dGET/ws/v1", ts)))
+		auth, err = c.transport.AuthenticateSigned(ctx, c.apiKeyID, c.passphrase, ts, base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+	} else {
+		loginToken, tokenErr := c.resolveLoginToken(ctx)
+		if tokenErr != nil {
+			_ = c.disconnectInternal()
+			return newAuthenticationError(tokenErr.Error())
+		}
+		auth, err = c.transport.Authenticate(ctx, loginToken)
+	}
 	if err != nil {
 		_ = c.disconnectInternal()
 		return newAuthenticationError(err.Error())

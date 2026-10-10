@@ -72,8 +72,7 @@ receives the private OPEN update (then cancel). Do not skip that subscribe when
 copying the pattern into your own scripts.
 
 Participant path (also in `bundle/README.md`): install Go, set the env names
-above, REST `Connect` (`POST /api/v1/auth/token`), WebSocket `Connect` (login
-uses that `access_token`), `Subscribe` to `orders` and `positions`, place with
+above, WebSocket `Connect` (signed API-key login), `Subscribe` to `orders` and `positions`, place with
 string `Price` / `Quantity`, read positions (`GetPositions` or
 `PositionsSnapshots`), then `CancelOrder`.
 
