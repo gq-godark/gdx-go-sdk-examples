@@ -459,7 +459,7 @@ func BuildGetOrderRequest(userUUID, correlationID []byte, orderID uint64, client
 
 // ParsePrivateGetOrder decodes a decrypted Get Order body. messageType is the
 // response header discriminant (`get_order` or `ack`). An ack with
-// ORDER_NOT_FOUND and a reply with no row are the same not-found error.
+// ORDER_NOT_FOUND is authoritative only when carried by an explicit ack.
 func ParsePrivateGetOrder(messageType string, plaintext []byte) (*OrderRow, error) {
 	mt := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(messageType)), "-", "_")
 	switch mt {
@@ -479,7 +479,7 @@ func orderRowFromGetOrderReply(plaintext []byte) (*OrderRow, error) {
 	}
 	row := reply.GetOrder()
 	if row == nil || row.GetOrderId() == 0 {
-		return nil, newOrderNotFoundError()
+		return nil, fmt.Errorf("malformed Get Order reply: missing venue order")
 	}
 	return orderRowFromProto(row), nil
 }

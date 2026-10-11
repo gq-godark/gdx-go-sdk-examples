@@ -117,8 +117,11 @@ func recoverUnknownPlace(
 	query func(context.Context, string) (*OrderRow, error),
 ) (*OrderAck, error) {
 	clientOrderID = strings.TrimSpace(clientOrderID)
-	if clientOrderID == "" || !isUnknownPlaceOutcome(placeErr) {
+	if !isUnknownPlaceOutcome(placeErr) {
 		return nil, placeErr
+	}
+	if clientOrderID == "" {
+		return nil, newUnknownOutcomeError("", placeErr)
 	}
 	row, err := query(ctx, clientOrderID)
 	if err != nil {
