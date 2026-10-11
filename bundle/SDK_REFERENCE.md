@@ -81,8 +81,7 @@ defer restClient.Disconnect(ctx)
 fmt.Printf("connected account=%s\n", restClient.Account())
 ```
 
-Key-pair `Connect` on `GodarkClient` calls `POST /api/v1/auth/token` and sends
-the returned `access_token` as the WebSocket login token.
+Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with HMAC-SHA256 and sends `api_key`, passphrase, timestamp, and signature. It does not mint or use a REST access token.
 
 The REST client supports place / modify / cancel, mass-quote, batch cancel /
 modify, leverage updates, encrypted open-order / position / account snapshots,

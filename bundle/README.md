@@ -91,9 +91,7 @@ replace github.com/gq-godark/gdx-go-sdk => ./vendor/godark/sdk
 (Or copy `sdk/` into your own project and reference it as
 `replace ... => ./sdk`.)
 
-Key-pair clients mint `POST /api/v1/auth/token` and log in on `/ws/v1` with
-that REST `access_token`. The key id, secret, and passphrase are not the
-WebSocket login token.
+Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with HMAC-SHA256 and sends `api_key`, passphrase, timestamp, and signature. It does not mint or use a REST access token. REST clients authenticate separately through `POST /api/v1/auth/token`.
 
 `/ws/v1` subscribe channels are `orders`, `positions`, `volume`,
 `open_interest`, and `funding_rate`. An unknown channel (including `trades`)
@@ -148,7 +146,7 @@ func main() {
     if err != nil {
         log.Fatal(err)
     }
-    if err := client.Connect(ctx); err != nil { // WS login uses the REST access token
+    if err := client.Connect(ctx); err != nil { // signed key-pair WS login
         log.Fatal(err)
     }
     defer client.Disconnect()
