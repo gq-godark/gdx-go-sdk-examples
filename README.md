@@ -46,16 +46,22 @@ Copy `.env.example` to `.env`. Set values in `.env` or the process environment.
 This file lists names only.
 
 Hosted key-pair auth: `GODARK_API_KEY_ID`, `GODARK_API_SECRET`,
-`GODARK_PASSPHRASE`. Optional: `GODARK_ACCOUNT` (fallback when auth omits the
-Solana account), `GODARK_EDGE_URL`, `GODARK_REST_URL`,
-`GDX_HPKE_STATIC_PUBLIC_KEY` (required on localnet; baked in for testnet and
-devnet).
+`GODARK_PASSPHRASE`. WebSocket login signs `GET /ws/v1` and returns the
+account. Protected REST signs every request
+(`API-Key`, `API-Passphrase`, `API-Timestamp`, `API-Signature`) and does not
+call `/api/v1/auth/token`. REST requires `GODARK_ACCOUNT` because the edge
+does not return a JWT. Localnet account:
+`4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`. Also `GODARK_EDGE_URL`,
+`GODARK_REST_URL`, and `GDX_HPKE_STATIC_PUBLIC_KEY` (required on localnet;
+baked in for testnet and devnet).
 
 ## Localnet (`gdx up`)
 
-Set `GODARK_EDGE_URL`, `GODARK_REST_URL`, `GODARK_API_KEY`, and
-`GDX_HPKE_STATIC_PUBLIC_KEY` in `.env`. See the commented localnet block in
-`.env.example`. Do not commit filled-in credentials.
+Set `GODARK_EDGE_URL`, `GODARK_REST_URL`, `GODARK_ACCOUNT`
+(`4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM` on localnet), the API key
+id/secret/passphrase used to HMAC-sign REST, and `GDX_HPKE_STATIC_PUBLIC_KEY`.
+Legacy `GODARK_API_KEY` is only a WebSocket login token. See the commented
+localnet block in `.env.example`. Do not commit filled-in credentials.
 
 ## Local development
 
@@ -64,7 +70,7 @@ go build ./examples/...                  # compile every example binary
 go vet ./...                             # static checks
 go run ./examples/quickstart             # run quickstart against testnet
 go run ./examples/full_trader_example    # run full trader against testnet
-go run ./examples/rest_client_example   # REST auth + account/public MD reads
+go run ./examples/rest_client_example   # signed REST reads + public market data
 ```
 
 `quickstart` subscribes to `orders` before placing so default **book** confirmation

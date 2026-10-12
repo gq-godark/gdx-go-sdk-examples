@@ -2,8 +2,6 @@ package godark
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -113,9 +111,10 @@ type ClientConfig struct {
 
 	// APIKeyID / APISecret / Passphrase are the modern key-pair credentials.
 	// All three must be set together (Passphrase may also come from
-	// GODARK_PASSPHRASE / GDX_PASSPHRASE). On Connect the client mints
-	// POST /api/v1/auth/token (client_credentials) and logs in with the
-	// returned access_token — the raw key triple is never sent on the socket.
+	// GODARK_PASSPHRASE / GDX_PASSPHRASE). On Connect the client signs
+	// GET /ws/v1 with HMAC-SHA256 (SHA-256 of the secret as the key) and
+	// sends API key, passphrase, timestamp, and signature. The raw secret
+	// is never sent on the socket.
 	APIKeyID   string
 	APISecret  string
 	Passphrase string
@@ -478,12 +477,10 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 	var err error
 	if c.apiKeyID != "" && c.apiSecret != "" && c.passphrase != "" {
 		ts := time.Now().UnixMilli()
-		sum := sha256.Sum256([]byte(c.apiSecret))
-		mac := hmac.New(sha256.New, sum[:])
-		_, _ = mac.Write([]byte(fmt.Sprintf("%dGET/ws/v1", ts)))
-		auth, err = c.transport.AuthenticateSigned(ctx, c.apiKeyID, c.passphrase, ts, base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+		sig := rest.Sign(c.apiSecret, ts, "GET", "/ws/v1", nil)
+		auth, err = c.transport.AuthenticateSigned(ctx, c.apiKeyID, c.passphrase, ts, sig)
 	} else {
-		loginToken, tokenErr := c.resolveLoginToken(ctx)
+		loginToken, tokenErr := c.resolveLoginToken()
 		if tokenErr != nil {
 			_ = c.disconnectInternal()
 			return newAuthenticationError(tokenErr.Error())
@@ -2165,38 +2162,14 @@ func resolveAuthToken(cfg ClientConfig) (string, error) {
 	return "", nil
 }
 
-func (c *GodarkClient) resolveLoginToken(ctx context.Context) (string, error) {
+func (c *GodarkClient) resolveLoginToken() (string, error) {
 	if c.apiKeyID != "" {
-		token, err := c.mintAccessToken(ctx)
-		if err != nil {
-			return "", err
-		}
-		c.mu.Lock()
-		c.authToken = token
-		c.mu.Unlock()
-		return token, nil
+		return "", errors.New("API key WebSocket login signs GET /ws/v1; secret and passphrase are required")
 	}
 	if c.authToken == "" {
 		return "", errors.New("missing login token")
 	}
 	return c.authToken, nil
-}
-
-func (c *GodarkClient) mintAccessToken(ctx context.Context) (string, error) {
-	restURL := restOriginFromEdgeURL(c.baseURL)
-	tr := rest.New(restURL, c.httpClient)
-	authData, err := tr.AuthTokenClientCredentials(ctx, c.apiKeyID, c.apiSecret, c.passphrase)
-	if err != nil {
-		return "", err
-	}
-	bearer, _ := authData["access_token"].(string)
-	if bearer == "" {
-		bearer, _ = authData["token"].(string)
-	}
-	if bearer == "" {
-		return "", errors.New("auth/token missing access_token/token")
-	}
-	return bearer, nil
 }
 
 func (c *GodarkClient) refreshInstruments(ctx context.Context) error {

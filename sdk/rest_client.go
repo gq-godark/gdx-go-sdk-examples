@@ -23,6 +23,11 @@ import (
 
 const defaultRestBaseURL = "https://api.godark-dex.com"
 
+// LocalnetAccount is the Solana account the local edge binds to API keys.
+// REST does not return it: set RestClientConfig.Account or GODARK_ACCOUNT /
+// GDX_ACCOUNT. WebSocket login still returns the account in auth_result.
+const LocalnetAccount = "4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM"
+
 // REST-local HPKE sequencer pins (Track A). Do not fill client.go
 // testnetHpkeStaticPublicKeyHex / devnetHpkeStaticPublicKeyHex here — those
 // are reserved for the separate WS pin PR.
@@ -45,8 +50,10 @@ type RestClientConfig struct {
 	// `https://host`), then falls back to the default production URL.
 	BaseURL string
 
-	// Account is a Solana base58 fallback for legacy local edges that omit the
-	// current account-bearing JWT subject.
+	// Account is the Solana base58 account for encrypted REST bodies. The edge
+	// resolves the same account from the API key and does not return a JWT.
+	// Also read from GODARK_ACCOUNT / GDX_ACCOUNT. On localnet this is
+	// LocalnetAccount.
 	Account string
 
 	// UserUUID is retained for source compatibility and legacy metadata only.
@@ -87,16 +94,17 @@ type GodarkRestClient struct {
 	fallback       string
 
 	mu            sync.RWMutex
-	bearer        string
+	connected     bool
+	signer        *rest.Signer
 	account       string
 	userUUID      string
-	tokenScope    string
 	walletAddr    string
 	nextRequestID atomic.Uint64
 }
 
 // NewRestClient validates the config and returns an unconnected client.
-// Call Connect to obtain a bearer token before encrypted trading RPCs.
+// Call Connect before protected RPCs. Connect does not mint a token; each
+// protected request is HMAC-signed.
 func NewRestClient(cfg RestClientConfig) (*GodarkRestClient, error) {
 	creds, err := resolveRestCredentials(RestClientConfig{
 		APIKey:     cfg.APIKey,
@@ -191,68 +199,25 @@ func (c *GodarkRestClient) Account() string {
 	return c.account
 }
 
-// BearerToken returns the active bearer token (or "" if not connected).
-func (c *GodarkRestClient) BearerToken() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.bearer
-}
-
-// TokenScope returns the OAuth scope string from the last auth/token response.
-func (c *GodarkRestClient) TokenScope() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.tokenScope
-}
-
-// Connect authenticates REST requests via POST /api/v1/auth/token. The current
-// encrypted-wire account is resolved from the response, JWT sub, or fallback.
+// Connect prepares HMAC signing. The edge resolves the account from the API
+// key and does not return a JWT, so Account (or GODARK_ACCOUNT / GDX_ACCOUNT)
+// must already be set. Public GETs do not require Connect.
 func (c *GodarkRestClient) Connect(ctx context.Context) error {
-	var (
-		authData map[string]any
-		err      error
-	)
-	if c.apiKeyID != "" {
-		authData, err = c.http.AuthTokenClientCredentials(ctx, c.apiKeyID, c.apiSecret, c.passphrase)
-	} else {
-		authData, err = c.http.AuthTokenLegacy(ctx, c.legacyToken)
+	if c.apiKeyID == "" || c.apiSecret == "" || c.passphrase == "" {
+		return newAuthenticationError("REST requests are HMAC-signed; set APIKeyID, APISecret, and Passphrase (legacy APIKey cannot sign)")
 	}
-	if err != nil {
-		return newAuthenticationError(err.Error())
-	}
-
-	bearer, _ := authData["access_token"].(string)
-	if bearer == "" {
-		bearer, _ = authData["token"].(string)
-	}
-	if bearer == "" {
-		return newAuthenticationError("auth/token missing access_token/token")
-	}
-
-	account, _ := authData["account"].(string)
-	account = strings.TrimSpace(account)
-	if account == "" {
-		if parsed, ok := accountFromAccessTokenJWT(bearer); ok {
-			account = parsed
-		}
-	}
-	if account == "" {
-		account = strings.TrimSpace(c.fallback)
-	}
+	account := strings.TrimSpace(c.fallback)
 	if _, err := identity.AccountToBytes(account); err != nil {
 		return newAuthenticationError(
-			"REST auth succeeded but account is missing or invalid; " +
-				"set RestClientConfig.Account or GODARK_ACCOUNT / GDX_ACCOUNT for a legacy local edge",
+			"the edge does not return the account on REST; set RestClientConfig.Account or GODARK_ACCOUNT / GDX_ACCOUNT" +
+				" (localnet account " + LocalnetAccount + ")",
 		)
 	}
 
-	scope, _ := authData["scope"].(string)
-
 	c.mu.Lock()
-	c.bearer = bearer
+	c.connected = true
+	c.signer = rest.NewSigner(c.apiKeyID, c.apiSecret, c.passphrase)
 	c.account = account
-	c.userUUID, _ = authData["user_uuid"].(string)
-	c.tokenScope = scope
 	c.mu.Unlock()
 
 	if err := c.refreshInstruments(ctx); err != nil {
@@ -262,23 +227,29 @@ func (c *GodarkRestClient) Connect(ctx context.Context) error {
 	return nil
 }
 
-// Disconnect revokes the bearer and resets local state.
-// Revocation is best-effort: errors are silently ignored.
+// Disconnect clears local signing state. There is no token to revoke.
 func (c *GodarkRestClient) Disconnect(ctx context.Context) error {
-	c.mu.RLock()
-	bearer := c.bearer
-	c.mu.RUnlock()
-	if bearer != "" {
-		_, _ = c.http.RevokeToken(ctx, bearer)
-	}
 	c.mu.Lock()
-	c.bearer = ""
+	c.connected = false
+	c.signer = nil
 	c.account = ""
 	c.userUUID = ""
-	c.tokenScope = ""
 	c.walletAddr = ""
 	c.mu.Unlock()
 	return nil
+}
+
+func (c *GodarkRestClient) requestSigner() *rest.Signer {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.requestSignerLocked()
+}
+
+func (c *GodarkRestClient) requestSignerLocked() *rest.Signer {
+	if !c.connected {
+		return nil
+	}
+	return c.signer
 }
 
 // -----------------------------------------------------------------------
@@ -486,13 +457,13 @@ func (c *GodarkRestClient) queryOrder(ctx context.Context, orderID uint64, clien
 // pubkey the SDK passes to GetBalance and other on-chain endpoints.
 func (c *GodarkRestClient) GetMe(ctx context.Context) (*MeProfile, error) {
 	c.mu.RLock()
-	bearer := c.bearer
+	signer := c.requestSignerLocked()
 	cachedWallet := c.walletAddr
 	c.mu.RUnlock()
-	if bearer == "" {
+	if signer == nil {
 		return nil, newConnectionError("not connected")
 	}
-	data, err := c.http.GetAuthMe(ctx, bearer)
+	data, err := c.http.GetAuthMe(ctx, signer)
 	if err != nil {
 		return nil, err
 	}
@@ -521,16 +492,13 @@ func (c *GodarkRestClient) GetMe(ctx context.Context) (*MeProfile, error) {
 // Calling this also nudges the edge's BalanceWatchService to start
 // streaming shielded-balance pushes for (authenticated user, owner).
 func (c *GodarkRestClient) GetBalance(ctx context.Context, owner string) (*Balance, error) {
-	c.mu.RLock()
-	bearer := c.bearer
-	c.mu.RUnlock()
-	if bearer == "" {
+	if c.requestSigner() == nil {
 		return nil, newConnectionError("not connected")
 	}
 	if strings.TrimSpace(owner) == "" {
 		return nil, errors.New("GetBalance: owner pubkey is required (use GetMyBalance to auto-resolve from /auth/me)")
 	}
-	data, err := c.http.GetShieldedPoolBalances(ctx, bearer, owner)
+	data, err := c.http.GetShieldedPoolBalances(ctx, c.requestSigner(), owner)
 	if err != nil {
 		return nil, err
 	}
@@ -564,13 +532,11 @@ func (c *GodarkRestClient) GetMyBalance(ctx context.Context) (*Balance, error) {
 
 // GetLeverage fetches per-symbol leverage settings via `GET /api/v1/leverage`.
 func (c *GodarkRestClient) GetLeverage(ctx context.Context) (*LeverageSettings, error) {
-	c.mu.RLock()
-	bearer := c.bearer
-	c.mu.RUnlock()
-	if bearer == "" {
+	signer := c.requestSigner()
+	if signer == nil {
 		return nil, newConnectionError("not connected")
 	}
-	raw, err := c.http.GetLeverage(ctx, bearer)
+	raw, err := c.http.GetLeverage(ctx, signer)
 	if err != nil {
 		return nil, err
 	}
@@ -903,31 +869,29 @@ func (c *GodarkRestClient) sendEncryptedEnvelope(
 		"request_id":     requestID,
 	}
 
-	c.mu.RLock()
-	bearer := c.bearer
-	c.mu.RUnlock()
+	signer := c.requestSigner()
 
 	var raw map[string]any
 	switch route.kind {
 	case "post_orders":
-		raw, err = c.http.PostOrdersEncrypted(ctx, bearer, payload)
+		raw, err = c.http.PostOrdersEncrypted(ctx, signer, payload)
 	case "post_leverage":
-		raw, err = c.http.PostLeverageEncrypted(ctx, bearer, payload)
+		raw, err = c.http.PostLeverageEncrypted(ctx, signer, payload)
 	case "post_path":
 		if route.postPath == "" {
 			return nil, nil, errors.New("post_path route requires postPath")
 		}
-		raw, err = c.http.PostEncrypted(ctx, bearer, route.postPath, payload)
+		raw, err = c.http.PostEncrypted(ctx, signer, route.postPath, payload)
 	case "delete":
 		if route.orderID == "" {
 			return nil, nil, errors.New("delete route requires orderID")
 		}
-		raw, err = c.http.DeleteOrderEncrypted(ctx, bearer, route.orderID, payload)
+		raw, err = c.http.DeleteOrderEncrypted(ctx, signer, route.orderID, payload)
 	case "patch":
 		if route.orderID == "" {
 			return nil, nil, errors.New("patch route requires orderID")
 		}
-		raw, err = c.http.PatchOrderEncrypted(ctx, bearer, route.orderID, payload)
+		raw, err = c.http.PatchOrderEncrypted(ctx, signer, route.orderID, payload)
 	default:
 		return nil, nil, fmt.Errorf("unsupported encrypted route: %q", route.kind)
 	}
@@ -1180,11 +1144,11 @@ func hasEncrypted(raw map[string]any) bool {
 
 func (c *GodarkRestClient) ensureReady() error {
 	c.mu.RLock()
-	bearer := c.bearer
+	connected := c.connected
 	account := c.account
 	hpkePin := c.hpkePinHex
 	c.mu.RUnlock()
-	if bearer == "" {
+	if !connected {
 		return newConnectionError("not connected: call Connect first")
 	}
 	if account == "" {

@@ -46,7 +46,9 @@ Optional:
 
 - `GODARK_EDGE_URL` — WebSocket origin. Empty uses the testnet preset.
 - `GODARK_REST_URL` — REST origin. Empty is derived from the edge host.
-- `GODARK_ACCOUNT` — Solana account fallback when an older edge omits it.
+- `GODARK_ACCOUNT` — required for REST. The edge does not return a JWT.
+  Localnet: `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`. WebSocket login
+  still returns the account; this value is only a fallback there.
 - `GDX_HPKE_STATIC_PUBLIC_KEY` — sequencer HPKE pin. Required on localnet;
   testnet and devnet pins are baked in. Aliases: `GDX_HPKE_STATIC_PUBKEY`,
   `GODARK_HPKE_STATIC_PUBLIC_KEY`, `VITE_GDX_HPKE_STATIC_PUBKEY`.
@@ -91,7 +93,7 @@ replace github.com/gq-godark/gdx-go-sdk => ./vendor/godark/sdk
 (Or copy `sdk/` into your own project and reference it as
 `replace ... => ./sdk`.)
 
-Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with HMAC-SHA256 and sends `api_key`, passphrase, timestamp, and signature. It does not mint or use a REST access token. REST clients authenticate separately through `POST /api/v1/auth/token`.
+Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with HMAC-SHA256 and sends `api_key`, passphrase, timestamp, and signature. Protected REST uses the same HMAC on each request (`API-Key`, `API-Passphrase`, `API-Timestamp`, `API-Signature`). There is no `POST /api/v1/auth/token`. Set `GODARK_ACCOUNT` for REST (localnet `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`).
 
 `/ws/v1` subscribe channels are `orders`, `positions`, `volume`,
 `open_interest`, and `funding_rate`. An unknown channel (including `trades`)
@@ -121,12 +123,13 @@ func main() {
         APIKeyID:   os.Getenv("GODARK_API_KEY_ID"),
         APISecret:  os.Getenv("GODARK_API_SECRET"),
         Passphrase: os.Getenv("GODARK_PASSPHRASE"),
+        Account:    os.Getenv("GODARK_ACCOUNT"),
         BaseURL:    os.Getenv("GODARK_REST_URL"),
     })
     if err != nil {
         log.Fatal(err)
     }
-    if err := rest.Connect(ctx); err != nil { // REST auth/token
+    if err := rest.Connect(ctx); err != nil { // signs later REST calls; account is GODARK_ACCOUNT
         log.Fatal(err)
     }
     defer rest.Disconnect(ctx)

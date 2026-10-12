@@ -43,20 +43,17 @@ func main() {
 	keyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
 	secret := envloader.First("GODARK_API_SECRET", "GDX_API_SECRET")
 	passphrase := envloader.First("GODARK_PASSPHRASE", "GDX_PASSPHRASE")
-	legacyKey := envloader.First("GODARK_API_KEY", "GDX_API_KEY")
+	account := envloader.First("GODARK_ACCOUNT", "GDX_ACCOUNT")
+	if keyID == "" || secret == "" || passphrase == "" || account == "" {
+		log.Fatal("Set GODARK_API_KEY_ID, GODARK_API_SECRET, GODARK_PASSPHRASE, and GODARK_ACCOUNT (localnet: " + godark.LocalnetAccount + ")")
+	}
 
 	cfg := godark.RestClientConfig{
-		BaseURL: base,
-		Account: envloader.First("GODARK_ACCOUNT", "GDX_ACCOUNT"),
-	}
-	if keyID != "" && secret != "" {
-		cfg.APIKeyID = keyID
-		cfg.APISecret = secret
-		cfg.Passphrase = passphrase
-	} else if legacyKey != "" {
-		cfg.APIKey = legacyKey
-	} else {
-		log.Fatal("Set GODARK_API_KEY_ID, GODARK_API_SECRET and GODARK_PASSPHRASE in .env")
+		BaseURL:    base,
+		APIKeyID:   keyID,
+		APISecret:  secret,
+		Passphrase: passphrase,
+		Account:    account,
 	}
 
 	client, err := godark.NewRestClient(cfg)

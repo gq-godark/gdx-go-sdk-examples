@@ -55,7 +55,7 @@ Lifecycle:
 
 ```go
 ctx := context.Background()
-if err := client.Connect(ctx); err != nil { ... }   // REST access_token, then WS login + HPKE
+if err := client.Connect(ctx); err != nil { ... }   // signed GET /ws/v1 login, then HPKE
 defer client.Disconnect()
 
 account := client.Account() // authenticated Solana account, base58
@@ -81,7 +81,7 @@ defer restClient.Disconnect(ctx)
 fmt.Printf("connected account=%s\n", restClient.Account())
 ```
 
-Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with HMAC-SHA256 and sends `api_key`, passphrase, timestamp, and signature. It does not mint or use a REST access token.
+Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with HMAC-SHA256 and sends `api_key`, passphrase, timestamp, and signature. REST does not mint an access token. Each protected REST request is signed the same way over `{timestamp}{METHOD}{path}{body}`, with headers `API-Key`, `API-Passphrase`, `API-Timestamp`, and `API-Signature`. The HMAC key is the raw SHA-256 of the API secret. Public `GET /api/v1/time`, `/api/v1/instruments`, and `/api/v1/rate-limits` stay unsigned. The edge allows 5 seconds of clock skew.
 
 The REST client supports place / modify / cancel, mass-quote, batch cancel /
 modify, leverage updates, encrypted open-order / position / account snapshots,
@@ -90,9 +90,11 @@ funding-rate / open-interest / volume reads. A client-order id is sealed inside 
 
 REST has no private push streams, subscriptions, automatic reconnect, or
 persistent HPKE session. Use `GodarkClient` for live private updates and
-subscription replay. `Account` / `GODARK_ACCOUNT` is a fallback for legacy
-edges that omit the authenticated Solana account; `UserUUID` remains
-compatibility metadata and is not used for encrypted request identity.
+subscription replay. REST does not receive the account from the edge, so
+`Account` / `GODARK_ACCOUNT` is required (localnet
+`4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`). WebSocket login still
+returns the account in `auth_result`. `UserUUID` remains compatibility
+metadata and is not used for encrypted request identity.
 
 ### Public market-data feed -- `MarketDataClient`
 

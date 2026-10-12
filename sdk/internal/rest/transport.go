@@ -1,9 +1,9 @@
 // Package rest is the HTTP transport for the GoDark REST API at /api/v1.
 //
-// Mirrors the python and rust reference implementations: every endpoint
-// returns a docs envelope `{ code, data, message?, request_id? }` which the
-// wrapper unwraps; non-zero `code` becomes a typed [EnvelopeError]. All
-// authenticated endpoints take a bearer token issued by `/auth/token`.
+// Docs envelopes `{ code, data, message?, request_id? }` are unwrapped;
+// non-zero `code` becomes a typed [EnvelopeError]. Protected calls are
+// HMAC-signed ([Signer]). Public GETs (`/api/v1/time`, `/api/v1/instruments`,
+// `/api/v1/rate-limits`, and the public market-data reads) are unsigned.
 package rest
 
 import (
@@ -61,8 +61,8 @@ func (t *Transport) SetClient(c *http.Client) { t.client = c }
 // Generic verbs
 // -----------------------------------------------------------------------
 
-func (t *Transport) doJSON(ctx context.Context, method, path string, bearer string, body any, query url.Values) (map[string]any, error) {
-	raw, err := t.doJSONRaw(ctx, method, path, bearer, body, query)
+func (t *Transport) doJSON(ctx context.Context, method, path string, signer *Signer, body any, query url.Values) (map[string]any, error) {
+	raw, err := t.doJSONRaw(ctx, method, path, signer, body, query)
 	if err != nil {
 		return nil, err
 	}
@@ -74,8 +74,8 @@ func (t *Transport) doJSON(ctx context.Context, method, path string, bearer stri
 // envelope. Use this only for endpoints that intentionally return their
 // payload at the response root (e.g. legacy / non-docs APIs like
 // shielded-pool, auth/me). Status >= 400 still surfaces as an error.
-func (t *Transport) doJSONRaw(ctx context.Context, method, path string, bearer string, body any, query url.Values) (map[string]any, error) {
-	v, err := t.doJSONValue(ctx, method, path, bearer, body, query)
+func (t *Transport) doJSONRaw(ctx context.Context, method, path string, signer *Signer, body any, query url.Values) (map[string]any, error) {
+	v, err := t.doJSONValue(ctx, method, path, signer, body, query)
 	if err != nil {
 		return nil, err
 	}
@@ -87,19 +87,23 @@ func (t *Transport) doJSONRaw(ctx context.Context, method, path string, bearer s
 }
 
 // doJSONValue is like doJSONRaw but accepts any JSON root (object or array).
-func (t *Transport) doJSONValue(ctx context.Context, method, path string, bearer string, body any, query url.Values) (any, error) {
-	u := t.base + path
+func (t *Transport) doJSONValue(ctx context.Context, method, path string, signer *Signer, body any, query url.Values) (any, error) {
+	// Sign the path the client actually requests, including the query string.
+	signedPath := path
 	if len(query) > 0 {
-		u += "?" + query.Encode()
+		signedPath += "?" + query.Encode()
 	}
+	u := t.base + signedPath
 
+	var bodyBytes []byte
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return nil, fmt.Errorf("marshal body: %w", err)
 		}
-		reader = bytes.NewReader(b)
+		bodyBytes = b
+		reader = bytes.NewReader(bodyBytes)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, u, reader)
@@ -109,8 +113,8 @@ func (t *Transport) doJSONValue(ctx context.Context, method, path string, bearer
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
+	if signer != nil {
+		signer.Apply(req, signedPath, bodyBytes, time.Now().UnixMilli())
 	}
 
 	resp, err := t.client.Do(req)
@@ -173,79 +177,45 @@ func envCode(env map[string]any) int {
 
 // TimePublic calls `GET /api/v1/time`.
 func (t *Transport) TimePublic(ctx context.Context) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodGet, "/api/v1/time", "", nil, nil)
-}
-
-// AuthTokenClientCredentials performs the docs RFC-6749 client-credentials
-// grant against `/api/v1/auth/token`.
-func (t *Transport) AuthTokenClientCredentials(ctx context.Context, clientID, clientSecret, passphrase string) (map[string]any, error) {
-	body := map[string]any{
-		"grant_type":    "client_credentials",
-		"client_id":     clientID,
-		"client_secret": clientSecret,
-	}
-	if passphrase != "" {
-		body["passphrase"] = passphrase
-	}
-	return t.doJSON(ctx, http.MethodPost, "/api/v1/auth/token", "", body, nil)
-}
-
-// AuthTokenLegacy issues `POST /api/v1/auth/token` with the legacy single
-// opaque token (the python SDK's `api_key` constructor).
-func (t *Transport) AuthTokenLegacy(ctx context.Context, token string) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodPost, "/api/v1/auth/token", "", map[string]any{"token": token}, nil)
-}
-
-// SessionSetup is deprecated: ECDH REST session setup is retired (HPKE is
-// WS-only). GodarkRestClient never calls this; kept for transport unit tests.
-func (t *Transport) SessionSetup(ctx context.Context, bearer, clientECDHPubKey string) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodPost, "/api/v1/session/setup", bearer, map[string]any{
-		"client_ecdh_pubkey": clientECDHPubKey,
-	}, nil)
+	return t.doJSON(ctx, http.MethodGet, "/api/v1/time", nil, nil, nil)
 }
 
 // PostOrdersEncrypted issues `POST /api/v1/orders` with an already-encrypted
 // body. The header + ciphertext layout is constructed by the SDK.
-func (t *Transport) PostOrdersEncrypted(ctx context.Context, bearer string, body map[string]any) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodPost, "/api/v1/orders", bearer, body, nil)
+func (t *Transport) PostOrdersEncrypted(ctx context.Context, signer *Signer, body map[string]any) (map[string]any, error) {
+	return t.doJSON(ctx, http.MethodPost, "/api/v1/orders", signer, body, nil)
 }
 
 // GetLeverage issues `GET /api/v1/leverage`.
-func (t *Transport) GetLeverage(ctx context.Context, bearer string) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodGet, "/api/v1/leverage", bearer, nil, nil)
+func (t *Transport) GetLeverage(ctx context.Context, signer *Signer) (map[string]any, error) {
+	return t.doJSON(ctx, http.MethodGet, "/api/v1/leverage", signer, nil, nil)
 }
 
 // PostLeverageEncrypted issues `POST /api/v1/leverage` with an already-
 // encrypted update-leverage body.
-func (t *Transport) PostLeverageEncrypted(ctx context.Context, bearer string, body map[string]any) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodPost, "/api/v1/leverage", bearer, body, nil)
+func (t *Transport) PostLeverageEncrypted(ctx context.Context, signer *Signer, body map[string]any) (map[string]any, error) {
+	return t.doJSON(ctx, http.MethodPost, "/api/v1/leverage", signer, body, nil)
 }
 
 // PostEncrypted issues an authenticated encrypted POST to an arbitrary
 // `/api/v1/...` path (e.g. openOrders snapshot RPCs, massQuote).
-func (t *Transport) PostEncrypted(ctx context.Context, bearer, path string, body map[string]any) (map[string]any, error) {
+func (t *Transport) PostEncrypted(ctx context.Context, signer *Signer, path string, body map[string]any) (map[string]any, error) {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	return t.doJSON(ctx, http.MethodPost, path, bearer, body, nil)
+	return t.doJSON(ctx, http.MethodPost, path, signer, body, nil)
 }
 
 // DeleteOrderEncrypted issues `DELETE /api/v1/orders/{order_id}` with an
 // encrypted body.
-func (t *Transport) DeleteOrderEncrypted(ctx context.Context, bearer, orderID string, body map[string]any) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodDelete, "/api/v1/orders/"+url.PathEscape(orderID), bearer, body, nil)
+func (t *Transport) DeleteOrderEncrypted(ctx context.Context, signer *Signer, orderID string, body map[string]any) (map[string]any, error) {
+	return t.doJSON(ctx, http.MethodDelete, "/api/v1/orders/"+url.PathEscape(orderID), signer, body, nil)
 }
 
 // PatchOrderEncrypted issues `PATCH /api/v1/orders/{order_id}` with an
 // encrypted modify body.
-func (t *Transport) PatchOrderEncrypted(ctx context.Context, bearer, orderID string, body map[string]any) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodPatch, "/api/v1/orders/"+url.PathEscape(orderID), bearer, body, nil)
-}
-
-// RevokeToken issues `POST /api/v1/auth/token/revoke`. Best-effort: errors
-// are typically silenced by callers.
-func (t *Transport) RevokeToken(ctx context.Context, bearer string) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodPost, "/api/v1/auth/token/revoke", bearer, nil, nil)
+func (t *Transport) PatchOrderEncrypted(ctx context.Context, signer *Signer, orderID string, body map[string]any) (map[string]any, error) {
+	return t.doJSON(ctx, http.MethodPatch, "/api/v1/orders/"+url.PathEscape(orderID), signer, body, nil)
 }
 
 // GetShieldedPoolBalances issues
@@ -264,14 +234,14 @@ func (t *Transport) RevokeToken(ctx context.Context, bearer string) (map[string]
 //
 // Note: hitting this endpoint also nudges the edge's BalanceWatchService
 // to start streaming shielded-balance pushes for (user, owner).
-func (t *Transport) GetShieldedPoolBalances(ctx context.Context, bearer, owner string) (map[string]any, error) {
-	return t.doJSONRaw(ctx, http.MethodGet, "/api/v1/shielded-pool/balances/"+url.PathEscape(owner), bearer, nil, nil)
+func (t *Transport) GetShieldedPoolBalances(ctx context.Context, signer *Signer, owner string) (map[string]any, error) {
+	return t.doJSONRaw(ctx, http.MethodGet, "/api/v1/shielded-pool/balances/"+url.PathEscape(owner), signer, nil, nil)
 }
 
 // GetAuthMe issues `GET /api/v1/auth/me` and returns the authenticated
 // user's profile (raw JSON root, snake_case keys -- not envelope-wrapped).
-func (t *Transport) GetAuthMe(ctx context.Context, bearer string) (map[string]any, error) {
-	return t.doJSONRaw(ctx, http.MethodGet, "/api/v1/auth/me", bearer, nil, nil)
+func (t *Transport) GetAuthMe(ctx context.Context, signer *Signer) (map[string]any, error) {
+	return t.doJSONRaw(ctx, http.MethodGet, "/api/v1/auth/me", signer, nil, nil)
 }
 
 func asObjectSlice(v any, path string) ([]map[string]any, error) {
@@ -292,13 +262,13 @@ func asObjectSlice(v any, path string) ([]map[string]any, error) {
 
 // GetInstruments issues `GET /api/v1/instruments` (public).
 func (t *Transport) GetInstruments(ctx context.Context) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodGet, "/api/v1/instruments", "", nil, nil)
+	return t.doJSON(ctx, http.MethodGet, "/api/v1/instruments", nil, nil, nil)
 }
 
 // GetFundingRates issues `GET /api/v1/market-data/funding-rates` (public, raw array).
 func (t *Transport) GetFundingRates(ctx context.Context) ([]map[string]any, error) {
 	const path = "/api/v1/market-data/funding-rates"
-	v, err := t.doJSONValue(ctx, http.MethodGet, path, "", nil, nil)
+	v, err := t.doJSONValue(ctx, http.MethodGet, path, nil, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +278,7 @@ func (t *Transport) GetFundingRates(ctx context.Context) ([]map[string]any, erro
 // GetOpenInterest issues `GET /api/v1/market-data/open-interest` (public, raw array).
 func (t *Transport) GetOpenInterest(ctx context.Context) ([]map[string]any, error) {
 	const path = "/api/v1/market-data/open-interest"
-	v, err := t.doJSONValue(ctx, http.MethodGet, path, "", nil, nil)
+	v, err := t.doJSONValue(ctx, http.MethodGet, path, nil, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +287,7 @@ func (t *Transport) GetOpenInterest(ctx context.Context) ([]map[string]any, erro
 
 // GetVolume issues `GET /api/v1/market-data/volume` (public, raw object).
 func (t *Transport) GetVolume(ctx context.Context) (map[string]any, error) {
-	return t.doJSONRaw(ctx, http.MethodGet, "/api/v1/market-data/volume", "", nil, nil)
+	return t.doJSONRaw(ctx, http.MethodGet, "/api/v1/market-data/volume", nil, nil, nil)
 }
 
 // IsEnvelopeError reports whether err is (or wraps) an *EnvelopeError.
