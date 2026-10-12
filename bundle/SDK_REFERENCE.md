@@ -85,7 +85,7 @@ Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with HMAC-SHA256 and sends
 
 The REST client supports place / modify / cancel, mass-quote, batch cancel /
 modify, leverage updates, encrypted open-order / position / account snapshots,
-authenticated order / profile / balance / leverage reads, and public
+authenticated order reads, and public
 funding-rate / open-interest / volume reads. A client-order id is sealed inside the encrypted place on both WebSocket and REST. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. Query by that id before retrying an unknown place.
 
 REST has no private push streams, subscriptions, automatic reconnect, or
