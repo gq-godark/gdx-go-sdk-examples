@@ -265,6 +265,11 @@ func (t *Transport) GetInstruments(ctx context.Context) (map[string]any, error) 
 	return t.doJSON(ctx, http.MethodGet, "/api/v1/instruments", nil, nil, nil)
 }
 
+// GetRateLimits issues `GET /api/v1/rate-limits` (public).
+func (t *Transport) GetRateLimits(ctx context.Context) (map[string]any, error) {
+	return t.doJSON(ctx, http.MethodGet, "/api/v1/rate-limits", nil, nil, nil)
+}
+
 // GetFundingRates issues `GET /api/v1/market-data/funding-rates` (public, raw array).
 func (t *Transport) GetFundingRates(ctx context.Context) ([]map[string]any, error) {
 	const path = "/api/v1/market-data/funding-rates"

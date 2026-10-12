@@ -581,6 +581,11 @@ func (c *GodarkRestClient) GetInstruments(ctx context.Context) (map[string]any, 
 	return c.http.GetInstruments(ctx)
 }
 
+// GetRateLimits calls `GET /api/v1/rate-limits` (public; Connect not required).
+func (c *GodarkRestClient) GetRateLimits(ctx context.Context) (map[string]any, error) {
+	return c.http.GetRateLimits(ctx)
+}
+
 func (c *GodarkRestClient) refreshInstruments(ctx context.Context) error {
 	data, err := c.http.GetInstruments(ctx)
 	if err != nil {

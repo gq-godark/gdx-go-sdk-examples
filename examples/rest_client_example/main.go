@@ -75,6 +75,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("GetInstruments: %v", err)
 	}
+	rateLimits, err := client.GetRateLimits(ctx)
+	if err != nil {
+		log.Fatalf("GetRateLimits: %v", err)
+	}
 	fmt.Printf("funding_rates: %d symbols (first=%v)\n", len(rates), firstOrNil(rates))
 	fmt.Printf("open_interest: %d symbols (first=%v)\n", len(oi), firstOrNil(oi))
 	syms, _ := vol["symbols"].([]any)
@@ -82,6 +86,8 @@ func main() {
 	fmt.Printf("time: %v\n", serverTime["server_time"])
 	instrumentRows, _ := instruments["instruments"].([]any)
 	fmt.Printf("instruments: %d\n", len(instrumentRows))
+	fmt.Printf("rate_limits: schema_version=%v default_vip_tier=%v\n",
+		rateLimits["schema_version"], rateLimits["default_vip_tier"])
 
 	fmt.Println("connecting (HMAC-signed REST; account from GODARK_ACCOUNT)...")
 	if err := client.Connect(ctx); err != nil {
