@@ -1548,6 +1548,12 @@ func ParseOrderUpdate(data []byte) (*OrderUpdate, error) {
 	if msg.RealizedPnl != nil {
 		out.RealizedPnl = *msg.RealizedPnl
 	}
+	if msg.AvgFillPrice != nil {
+		out.AvgFillPrice = *msg.AvgFillPrice
+	}
+	if msg.TradingFee != nil {
+		out.TradingFee = *msg.TradingFee
+	}
 	return out, nil
 }
 

@@ -173,8 +173,15 @@ type OrderUpdate struct {
 	Timestamp     uint64
 	// Leverage is the client-selected leverage at order-placement time (1 = 1x).
 	Leverage int32
-	// RealizedPnl is set on closing / terminal fills; empty when absent.
+	// RealizedPnl is an exact decimal string set on closing / terminal fills.
+	// Empty when the proto field is absent.
 	RealizedPnl string
+	// AvgFillPrice is the cumulative execution VWAP as an exact decimal string.
+	// Empty when the proto field is absent. It is not the submitted limit in Price.
+	AvgFillPrice string
+	// TradingFee is an exact decimal string, including a leading minus for maker
+	// rebates. Empty when the proto field is absent.
+	TradingFee string
 }
 
 // PositionUpdate is a push frame describing a single position delta (fill,

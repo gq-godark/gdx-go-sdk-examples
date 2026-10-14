@@ -478,8 +478,20 @@ func drainOrderUpdates(c *godark.GodarkClient, label string) {
 			if u.PostOnly {
 				badges += "  post_only=true"
 			}
-			fmt.Printf("ORDER  %s  id=%s  status=%s  filled=%s  remaining=%s%s\n",
-				u.UpdateType, u.OrderID, u.Status, u.FilledQty, u.RemainingQty, badges)
+			// Price stays the submitted limit. AvgFillPrice is execution VWAP.
+			// Print the exact decimal strings only when the venue sent them.
+			// A negative TradingFee is a maker rebate.
+			if u.AvgFillPrice != "" {
+				badges += fmt.Sprintf("  AvgFillPrice=%s", u.AvgFillPrice)
+			}
+			if u.TradingFee != "" {
+				badges += fmt.Sprintf("  TradingFee=%s", u.TradingFee)
+			}
+			if u.RealizedPnl != "" {
+				badges += fmt.Sprintf("  RealizedPnl=%s", u.RealizedPnl)
+			}
+			fmt.Printf("ORDER  %s  id=%s  status=%s  price=%s  filled=%s  remaining=%s%s\n",
+				u.UpdateType, u.OrderID, u.Status, u.Price, u.FilledQty, u.RemainingQty, badges)
 		default:
 			if count > 0 {
 				fmt.Printf("  (%d order update(s) %s)\n", count, label)

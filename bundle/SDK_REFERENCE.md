@@ -168,7 +168,7 @@ so a slow consumer can never deadlock the recv loop.
 
 ```go
 for upd := range client.OrderUpdates() {
-    fmt.Printf("status=%s filled=%s\n", upd.Status, upd.FilledQty)
+    fmt.Printf("status=%s price=%s filled=%s\n", upd.Status, upd.Price, upd.FilledQty)
 }
 
 client.OnPositionUpdate(func(p *godark.PositionUpdate) { ... })
@@ -183,6 +183,10 @@ client.OnError(func(err error)          { ... }) // non-fatal session errors
 client.OnDisconnect(func()              { ... }) // WS closed (any reason)
 client.OnReconnect(func()               { ... }) // automatic reconnect succeeded
 ```
+
+On a live `OrderUpdate`, `Price` is the submitted limit (working price), an exact decimal string. `AvgFillPrice` is the cumulative execution VWAP, also an exact decimal string. It is empty when the sequencer omits the field, including before any fill, and it is not the submitted limit in `Price`. Do not copy `Price` into `AvgFillPrice` when the VWAP is absent.
+
+`TradingFee` and `RealizedPnl` are exact decimal strings and are empty when absent. A negative `TradingFee` is a maker rebate; keep the signed decimal as received. `RealizedPnl` is set on closing or terminal fills and stays empty when the fill did not realize PnL.
 
 Subscribe with `client.Subscribe(ctx, "orders", "positions")`. The `/ws/v1`
 channel set is `orders`, `positions`, `volume`, `open_interest`, and

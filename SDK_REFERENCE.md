@@ -76,6 +76,8 @@ and `STOP_MARKET`; omit it (nil) to use the venue max walk cap. `PEG` is
 incompatible with post-only. A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. Query by that id before retrying an unknown place, then cancel the venue order id. Disconnect does not cancel resting orders.
 See `bundle/SDK_REFERENCE.md` for recipient-facing trading-command examples.
 
+On a live `OrderUpdate` (`sdk/types.go`), `Price` is the submitted limit, an exact decimal string. `AvgFillPrice` is the cumulative execution VWAP, also an exact decimal string. `AvgFillPrice`, `TradingFee`, and `RealizedPnl` are empty strings when the proto field is absent. `AvgFillPrice` is empty before any fill and is not the submitted limit in `Price`; do not substitute `Price` when it is empty. A negative `TradingFee` is a maker rebate; keep the signed decimal as received. `RealizedPnl` is set on closing or terminal fills and stays empty when the fill did not realize PnL.
+
 Current `gdx-core` encrypted wire identity is the authenticated 32-byte Solana
 account. The vendored SDK derives it from `auth_result.account` / JWT `sub` and
 exposes it through `Client.Account()`; UUID accessors are legacy metadata only.
