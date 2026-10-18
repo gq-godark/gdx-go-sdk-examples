@@ -238,7 +238,8 @@ type GodarkClient struct {
 	accountID      string
 	loginSessionID string
 	tokenExpiresAt string
-	connected      bool
+	connected   bool
+	sessionSeqs []uint64
 
 	// per-stream queues + callbacks
 	orderQueue              chan *OrderUpdate
@@ -543,6 +544,32 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 // from multiple goroutines.
 func (c *GodarkClient) Disconnect() error {
 	return c.disconnectInternal()
+}
+
+// Logout sends docs op logout when the socket is up, then closes it.
+func (c *GodarkClient) Logout(ctx context.Context) error {
+	c.mu.Lock()
+	connected := c.connected
+	c.intentionalClose = true
+	c.mu.Unlock()
+	if connected && c.transport.UseDocsWire() {
+		_, _ = c.transport.SendCommand(ctx, map[string]any{
+			"id":   uuid.NewString(),
+			"op":   "logout",
+			"args": map[string]any{},
+		})
+	}
+	return c.Disconnect()
+}
+
+// SessionSeqs returns encrypted-push session_seq values in arrival order.
+// Zero values are omitted.
+func (c *GodarkClient) SessionSeqs() []uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]uint64, len(c.sessionSeqs))
+	copy(out, c.sessionSeqs)
+	return out
 }
 
 func (c *GodarkClient) disconnectInternal() error {
@@ -1711,6 +1738,9 @@ func (c *GodarkClient) BatchModify(ctx context.Context, symbol string, legs []Ba
 		}
 		return nil, newOrderError("expected batch_modify_ack inside encrypted push", "")
 	}
+	if ack.ErrorCode != nil {
+		return nil, newOrderError(ack.RejectText, strconv.FormatUint(uint64(*ack.ErrorCode), 10))
+	}
 	return ack, nil
 }
 
@@ -1798,6 +1828,11 @@ func (c *GodarkClient) dispatchFundingRateUpdate(u *FundingRateUpdate) {
 }
 
 func (c *GodarkClient) dispatchEncryptedPush(msg transport.Message) {
+	if seq := coerceUint64(msg["session_seq"]); seq != 0 {
+		c.mu.Lock()
+		c.sessionSeqs = append(c.sessionSeqs, seq)
+		c.mu.Unlock()
+	}
 	ctB64, _ := msg["encrypted_body"].(string)
 	ct, err := base64.StdEncoding.DecodeString(ctB64)
 	if err != nil {

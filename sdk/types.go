@@ -132,10 +132,14 @@ type BatchModifyLegResult struct {
 }
 
 // BatchModifyAck is the batch-level result of a batch modify.
+// ErrorCode and RejectText are set when the sequencer rejects the whole
+// request before any leg is amended.
 type BatchModifyAck struct {
-	Success  bool
-	Sequence string
-	Results  []BatchModifyLegResult
+	Success    bool
+	Sequence   string
+	Results    []BatchModifyLegResult
+	ErrorCode  *uint32
+	RejectText string
 }
 
 // TpslAck is the RPC reply for amend / cancel TP-SL (live feed remains TpslUpdate).

@@ -1486,9 +1486,11 @@ func ParseBatchModifyAck(data []byte) (*BatchModifyAck, bool, error) {
 		})
 	}
 	return &BatchModifyAck{
-		Success:  success,
-		Sequence: fmt.Sprintf("%d", a.Sequence),
-		Results:  results,
+		Success:    success && a.ErrorCode == nil,
+		Sequence:   fmt.Sprintf("%d", a.Sequence),
+		Results:    results,
+		ErrorCode:  a.ErrorCode,
+		RejectText: a.GetRejectText(),
 	}, true, nil
 }
 
