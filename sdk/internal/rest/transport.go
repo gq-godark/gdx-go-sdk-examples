@@ -30,6 +30,22 @@ func (e *EnvelopeError) Error() string {
 	return fmt.Sprintf("rest envelope error code=%d message=%q", e.Code, e.Message)
 }
 
+// StatusError is an HTTP response that is not 2xx. Status 408 and 5xx on
+// place are an unknown outcome.
+type StatusError struct {
+	Status int
+	Method string
+	URL    string
+	Body   string
+}
+
+func (e *StatusError) Error() string {
+	if e.Body == "" {
+		return fmt.Sprintf("%s %s: status %d (empty body)", e.Method, e.URL, e.Status)
+	}
+	return fmt.Sprintf("%s %s: status %d: %s", e.Method, e.URL, e.Status, e.Body)
+}
+
 // Transport is a thin net/http wrapper that asserts the docs envelope shape.
 type Transport struct {
 	base    string
@@ -41,7 +57,7 @@ type Transport struct {
 // Pass nil for client to use a default 30s-timeout http.Client.
 func New(base string, client *http.Client) *Transport {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{Timeout: 45 * time.Second}
 	}
 	return &Transport{
 		base:    strings.TrimRight(base, "/"),
@@ -127,14 +143,13 @@ func (t *Transport) doJSONValue(ctx context.Context, method, path string, signer
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
 	}
-	if resp.StatusCode >= 500 {
-		return nil, fmt.Errorf("%s %s: server status %d: %s", method, u, resp.StatusCode, string(respBody))
-	}
 	if resp.StatusCode >= 400 {
-		if len(respBody) == 0 {
-			return nil, fmt.Errorf("%s %s: status %d (empty body)", method, u, resp.StatusCode)
+		return nil, &StatusError{
+			Status: resp.StatusCode,
+			Method: method,
+			URL:    u,
+			Body:   strings.TrimSpace(string(respBody)),
 		}
-		return nil, fmt.Errorf("%s %s: status %d: %s", method, u, resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
 
 	var out any

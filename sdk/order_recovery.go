@@ -77,6 +77,10 @@ func isUnknownPlaceOutcome(err error) bool {
 	if errors.As(err, &env) {
 		return false
 	}
+	var httpStatus *rest.StatusError
+	if errors.As(err, &httpStatus) {
+		return httpStatus.Status == 408 || httpStatus.Status >= 500
+	}
 	var uo *UnknownOutcomeError
 	if errors.As(err, &uo) {
 		return false

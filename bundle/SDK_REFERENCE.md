@@ -197,7 +197,7 @@ reconnect. Read positions from `PositionsSnapshots` after subscribing to
 
 Default transport heartbeat settings: ping every `30s`, absolute stale timeout
 `120s`, missed-heartbeat limit `2` consecutive intervals without inbound traffic.
-Stale disconnects surface through `OnError` before the socket closes.
+Stale disconnects surface through `OnError` before the socket closes. A disconnect does not cancel resting orders.
 
 ## Error handling
 

@@ -38,6 +38,7 @@ const (
 	OrderStatusFilled          OrderStatus = "FILLED"
 	OrderStatusCancelled       OrderStatus = "CANCELLED"
 	OrderStatusRejected        OrderStatus = "REJECTED"
+	OrderStatusTriggered       OrderStatus = "TRIGGERED"
 )
 
 type OrderUpdateType string
@@ -168,6 +169,7 @@ var orderStatusFromProto = map[int32]OrderStatus{
 	3: OrderStatusFilled,
 	4: OrderStatusCancelled,
 	5: OrderStatusRejected,
+	6: OrderStatusTriggered,
 }
 
 var orderUpdateTypeFromProto = map[int32]OrderUpdateType{
