@@ -1170,8 +1170,9 @@ func (x *GetAccountRequest) GetCorrelationId() []byte {
 // `[A-Za-z0-9_-]`, and a present-but-blank (whitespace) value is rejected
 // as invalid attributes — it is not treated as absent. The sequencer keeps
 // the mapping for 24 h after the order is terminal. A duplicate place with
-// the same (account, client_order_id) returns the original order, or the
-// original admission rejection, and does not create a second order.
+// the same (account, client_order_id) returns the original order and does
+// not create a second order. After a rejection the id is free: Get Order
+// reads the rejection until a new place reuses the id.
 type GetOrderRequest struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Account []byte                 `protobuf:"bytes,1,opt,name=account,proto3" json:"account,omitempty"`
@@ -2450,7 +2451,7 @@ type PlaceOrderInput struct {
 	// Bot-generated client id. Encrypted with the place body. 1–64 chars,
 	// charset `[A-Za-z0-9_-]`. Present-but-blank is rejected. Held 24 h after
 	// terminal. A second place with the same (account, id) returns the
-	// original order or the original admission rejection.
+	// original order. A rejected id may be placed again.
 	ClientOrderId *string `protobuf:"bytes,30,opt,name=client_order_id,json=clientOrderId,proto3,oneof" json:"client_order_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
