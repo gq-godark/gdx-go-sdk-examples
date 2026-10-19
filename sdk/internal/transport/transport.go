@@ -88,6 +88,16 @@ func (c *Config) useDocsWire() bool { return !c.LegacyWire }
 // Message is the normalized inbound message envelope handled by the client.
 type Message = map[string]any
 
+var (
+	// ErrNotConnected means the frame was not written: no live socket.
+	ErrNotConnected = errors.New("not connected")
+	// ErrClosed means the socket closed after the frame was written and
+	// before its reply arrived.
+	ErrClosed = errors.New("transport closed while awaiting ack")
+	// ErrCommandTimeout means no reply arrived within CommandTimeout.
+	ErrCommandTimeout = errors.New("command timed out")
+)
+
 // Handlers are the callbacks the client registers for unsolicited frames.
 type Handlers struct {
 	OnAuthResult         func(Message)
@@ -111,6 +121,10 @@ type Transport struct {
 	conn      *websocket.Conn
 	connected bool
 	closed    bool
+
+	// writeMu serializes every frame write (commands, heartbeat ping, and
+	// pong replies to edge pings).
+	writeMu sync.Mutex
 
 	// Command waiters.
 	//
@@ -249,13 +263,22 @@ func (t *Transport) SendBinary(ctx context.Context, payload []byte) error {
 	connected := t.connected
 	t.mu.Unlock()
 	if conn == nil || !connected {
-		return errors.New("not connected")
+		return ErrNotConnected
 	}
-	if err := conn.Write(ctx, websocket.MessageBinary, payload); err != nil {
+	if err := t.writeFrame(ctx, conn, websocket.MessageBinary, payload); err != nil {
 		t.handleWriteError(ctx, conn, err)
 		return err
 	}
 	return nil
+}
+
+func (t *Transport) writeFrame(ctx context.Context, conn *websocket.Conn, typ websocket.MessageType, payload []byte) error {
+	if conn == nil {
+		return ErrNotConnected
+	}
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	return conn.Write(ctx, typ, payload)
 }
 
 // SendJSON serializes obj and writes it as a single WebSocket text frame.
@@ -265,13 +288,13 @@ func (t *Transport) SendJSON(ctx context.Context, obj any) error {
 	connected := t.connected
 	t.mu.Unlock()
 	if conn == nil || !connected {
-		return errors.New("not connected")
+		return ErrNotConnected
 	}
 	b, err := json.Marshal(obj)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+	if err := t.writeFrame(ctx, conn, websocket.MessageText, b); err != nil {
 		t.handleWriteError(ctx, conn, err)
 		return err
 	}
@@ -438,10 +461,10 @@ func (t *Transport) awaitWaiter(ctx context.Context, waiter chan Message) (Messa
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-timer.C:
-		return nil, fmt.Errorf("command timed out after %s", timeout)
+		return nil, fmt.Errorf("%w after %s", ErrCommandTimeout, timeout)
 	case msg, ok := <-waiter:
 		if !ok {
-			return nil, errors.New("transport closed while awaiting ack")
+			return nil, ErrClosed
 		}
 		return msg, nil
 	}
@@ -574,42 +597,42 @@ func (t *Transport) ResolveCommand(msg Message) bool {
 }
 
 // resolveLocked routes a response to its waiter by correlation id, then wire
-// id, then the serialized single slot. Callers must hold pendingMu.
+// id, then the serialized single slot. A reply that carries a correlation id
+// only completes the waiter with that id: a late reply for another command
+// is dropped. Callers must hold pendingMu.
 func (t *Transport) resolveLocked(msg Message) bool {
-	if corr := correlationKey(msg["correlation_id"]); corr != "" {
+	rawCorr := msg["correlation_id"]
+	corr := correlationKey(rawCorr)
+	if corr != "" {
 		if ch, ok := t.byCorr[corr]; ok {
-			t.forgetLocked(ch)
-			select {
-			case ch <- msg:
-				return true
-			default:
-				return true
+			t.deliverLocked(ch, msg)
+			return true
+		}
+		// float64 JSON numbers cannot hold 128 bits; match on the rounded value.
+		if f, ok := rawCorr.(float64); ok {
+			for key, ch := range t.byCorr {
+				if correlationKeyAsFloat(key) == f {
+					t.deliverLocked(ch, msg)
+					return true
+				}
 			}
 		}
 	}
 	if wireID, _ := msg["wire_id"].(string); wireID != "" {
 		if ch, ok := t.byWireID[wireID]; ok {
-			t.forgetLocked(ch)
-			select {
-			case ch <- msg:
-				return true
-			default:
-				return true
-			}
+			t.deliverLocked(ch, msg)
+			return true
 		}
 	}
-	// Decimal and hex correlation ids normalize to the same key above. When
-	// they still miss (truncated JSON numbers, omitted id) and exactly one
-	// encrypted command is in flight, deliver to that waiter.
+	if corr != "" {
+		return false
+	}
+	// No correlation id on the reply: deliver only when exactly one encrypted
+	// command is in flight.
 	if len(t.byCorr) == 1 {
 		for _, ch := range t.byCorr {
-			t.forgetLocked(ch)
-			select {
-			case ch <- msg:
-				return true
-			default:
-				return true
-			}
+			t.deliverLocked(ch, msg)
+			return true
 		}
 	}
 	if t.pending != nil {
@@ -621,6 +644,23 @@ func (t *Transport) resolveLocked(msg Message) bool {
 		}
 	}
 	return false
+}
+
+func (t *Transport) deliverLocked(ch chan Message, msg Message) {
+	t.forgetLocked(ch)
+	select {
+	case ch <- msg:
+	default:
+	}
+}
+
+func correlationKeyAsFloat(key string) float64 {
+	n, ok := new(big.Int).SetString(key, 16)
+	if !ok {
+		return -1
+	}
+	f, _ := new(big.Float).SetInt(n).Float64()
+	return f
 }
 
 // forgetLocked removes ch from both keyed waiter maps. Callers hold pendingMu.
@@ -804,7 +844,25 @@ func (t *Transport) recvLoop(ctx context.Context, conn *websocket.Conn, cancel c
 		if err := json.Unmarshal(raw, &msg); err != nil {
 			continue
 		}
+		if op, _ := msg["op"].(string); op == "ping" {
+			t.replyPong(ctx, conn, msg["id"])
+			continue
+		}
 		t.dispatch(normalizeInboundMessage(msg))
+	}
+}
+
+// replyPong answers an edge `{"id":..,"op":"ping"}` with `{"op":"pong","id":..}`.
+// gdx-edge closes a socket that does not answer its idle ping.
+func (t *Transport) replyPong(ctx context.Context, conn *websocket.Conn, id any) {
+	b, err := json.Marshal(map[string]any{"op": "pong", "id": id})
+	if err != nil {
+		return
+	}
+	pongCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := t.writeFrame(pongCtx, conn, websocket.MessageText, b); err != nil && ctx.Err() == nil {
+		t.closeForWriteFailure(conn)
 	}
 }
 
@@ -1045,7 +1103,7 @@ func (t *Transport) heartbeatLoop(ctx context.Context, conn *websocket.Conn) {
 			}
 
 			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := sendJSONOnConn(pingCtx, conn, payload)
+			err := t.sendJSONOnConn(pingCtx, conn, payload)
 			cancel()
 			if err != nil {
 				// Write half gone (or ping timed out) while read may still be
@@ -1059,15 +1117,12 @@ func (t *Transport) heartbeatLoop(ctx context.Context, conn *websocket.Conn) {
 	}
 }
 
-func sendJSONOnConn(ctx context.Context, conn *websocket.Conn, obj any) error {
-	if conn == nil {
-		return errors.New("not connected")
-	}
+func (t *Transport) sendJSONOnConn(ctx context.Context, conn *websocket.Conn, obj any) error {
 	b, err := json.Marshal(obj)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	return conn.Write(ctx, websocket.MessageText, b)
+	return t.writeFrame(ctx, conn, websocket.MessageText, b)
 }
 
 func (t *Transport) afterDisconnect(conn *websocket.Conn, cancel context.CancelFunc) {

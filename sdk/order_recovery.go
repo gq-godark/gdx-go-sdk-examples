@@ -3,52 +3,153 @@ package godark
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/gq-godark/gdx-go-sdk/internal/rest"
+	"github.com/gq-godark/gdx-go-sdk/internal/transport"
+	commonpb "github.com/gq-godark/gdx-go-sdk/proto/gdx/common/v1"
 )
 
-func cancelSymbolID(symbol string, rowSymbolID int64, resolve func(string) (int64, error)) (uint64, error) {
-	if symbol != "" {
-		sid, err := resolve(symbol)
-		if err != nil {
-			return 0, err
+const (
+	maxClientOrderIDLen = 64
+	orderNotFoundCode   = int(commonpb.OrderErrorCode_ORDER_ERROR_CODE_ORDER_NOT_FOUND)
+)
+
+// normalizeClientOrderID trims a client order id and checks the core rule:
+// 1-64 characters of [A-Za-z0-9_-]. An empty input is "omitted" and returns
+// "". A non-empty input that trims to blank is an error.
+func normalizeClientOrderID(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return "", errors.New("client_order_id is blank; omit it or set 1-64 chars of [A-Za-z0-9_-]")
+	}
+	if len(id) > maxClientOrderIDLen {
+		return "", errors.New("client_order_id must be 1-64 chars of [A-Za-z0-9_-]")
+	}
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+		if !ok {
+			return "", errors.New("client_order_id must be 1-64 chars of [A-Za-z0-9_-]")
 		}
-		return uint64(sid), nil
 	}
-	if rowSymbolID > 0 {
-		return uint64(rowSymbolID), nil
-	}
-	return 0, errors.New("CancelOrderByClientID: symbol is required")
+	return id, nil
 }
 
-func tradingHeaderSymbolID(symbolMap map[string]int64) uint64 {
-	if id, ok := symbolMap["BTC-USDC-PERP"]; ok && id > 0 {
-		return uint64(id)
+// requireClientOrderID is normalizeClientOrderID for selectors where the id
+// is mandatory (Get Order and cancel by client id).
+func requireClientOrderID(raw string) (string, error) {
+	id, err := normalizeClientOrderID(raw)
+	if err != nil {
+		return "", err
 	}
-	for _, id := range symbolMap {
-		if id > 0 {
-			return uint64(id)
-		}
+	if id == "" {
+		return "", errors.New("client_order_id is required")
 	}
-	return 1
+	return id, nil
 }
 
-func placeClientOrderID(req PlaceOrderRequest, extra string) string {
-	if id := strings.TrimSpace(req.ClientOrderID); id != "" {
-		return id
+func placeClientOrderID(req PlaceOrderRequest, extra string) (string, error) {
+	if req.ClientOrderID != "" {
+		return normalizeClientOrderID(req.ClientOrderID)
 	}
-	return strings.TrimSpace(extra)
+	return normalizeClientOrderID(extra)
 }
 
 func withPlaceClientOrderID(opts PlaceOrderOptions, clientOrderID string) PlaceOrderOptions {
-	opts.ClientOrderID = strings.TrimSpace(clientOrderID)
+	opts.ClientOrderID = clientOrderID
 	return opts
 }
 
-// isUnknownPlaceOutcome is true when the place command was submitted but no
-// definitive ack came back (timeout or disconnect). Local validation and
-// sequencer rejects are definitive.
+// querySymbolID picks the Get Order header symbol. The body selects the
+// order; the header still needs a symbol the edge accepts. Order: the hint
+// (place symbol), the configured default, BTC-USDC-PERP, then the lowest id.
+func querySymbolID(symbolMap map[string]int64, defaultSymbol, hint string) (uint64, error) {
+	for _, name := range []string{hint, defaultSymbol, "BTC-USDC-PERP"} {
+		if name == "" {
+			continue
+		}
+		if id, ok := symbolMap[name]; ok && id > 0 {
+			return uint64(id), nil
+		}
+	}
+	ids := make([]int64, 0, len(symbolMap))
+	for _, id := range symbolMap {
+		if id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return 0, errors.New("no symbol available for the Get Order header; set SymbolMap or DefaultSymbol")
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return uint64(ids[0]), nil
+}
+
+func isTerminalOrderStatus(s OrderStatus) bool {
+	switch s {
+	case OrderStatusFilled, OrderStatusCancelled, OrderStatusRejected, OrderStatusTriggered:
+		return true
+	}
+	return false
+}
+
+// cancellableRow returns the venue order id and symbol id to cancel. A
+// terminal row, a row with an unknown status, or a row without a symbol is
+// refused before any cancel is sent.
+func cancellableRow(row *OrderRow) (uint64, uint64, error) {
+	if isTerminalOrderStatus(row.Status) {
+		return 0, 0, newOrderError(
+			fmt.Sprintf("order %s is %s and cannot be cancelled", row.OrderID, row.Status),
+			"ORDER_NOT_CANCELLABLE",
+			fmt.Sprintf("The order is already %s.", strings.ToLower(string(row.Status))),
+		)
+	}
+	switch row.Status {
+	case OrderStatusNew, OrderStatusPartiallyFilled:
+	default:
+		return 0, 0, newOrderError(
+			fmt.Sprintf("order %s has an unrecognized status; cancel by order id instead", row.OrderID),
+			"ORDER_STATUS_UNKNOWN",
+		)
+	}
+	if row.SymbolID <= 0 {
+		return 0, 0, newOrderError(
+			fmt.Sprintf("order %s has no symbol; cancel by order id instead", row.OrderID), "")
+	}
+	oid, err := strconv.ParseUint(row.OrderID, 10, 64)
+	if err != nil || oid == 0 {
+		return 0, 0, newOrderNotFoundError()
+	}
+	return oid, uint64(row.SymbolID), nil
+}
+
+// isUnknownPlaceStatus is the HTTP status rule shared with the other SDKs:
+// 408 and 500/502/503/504 may have applied the place. Other statuses are
+// definitive.
+func isUnknownPlaceStatus(status int) bool {
+	switch status {
+	case 408, 500, 502, 503, 504:
+		return true
+	}
+	return false
+}
+
+// isUnknownPlaceOutcome is true when the place may have reached the venue but
+// no definitive reply came back (timeout, disconnect, gateway status). Local
+// validation, a frame that was never written, and venue rejects are
+// definitive.
 func isUnknownPlaceOutcome(err error) bool {
 	if err == nil {
 		return false
@@ -59,6 +160,10 @@ func isUnknownPlaceOutcome(err error) bool {
 	}
 	var nf *OrderNotFoundError
 	if errors.As(err, &nf) {
+		return false
+	}
+	var uo *UnknownOutcomeError
+	if errors.As(err, &uo) {
 		return false
 	}
 	var ae *AuthenticationError
@@ -79,55 +184,63 @@ func isUnknownPlaceOutcome(err error) bool {
 	}
 	var httpStatus *rest.StatusError
 	if errors.As(err, &httpStatus) {
-		return httpStatus.Status == 408 || httpStatus.Status >= 500
+		return isUnknownPlaceStatus(httpStatus.Status)
 	}
-	var uo *UnknownOutcomeError
-	if errors.As(err, &uo) {
+	if errors.Is(err, transport.ErrNotConnected) {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "not connected") || strings.Contains(msg, "not authenticated") {
-		return false
+	var ce *ConnectionError
+	if errors.As(err, &ce) {
+		return !ce.notSent
 	}
 	var to *TimeoutError
 	if errors.As(err, &to) {
 		return true
 	}
-	var ce *ConnectionError
-	if errors.As(err, &ce) {
+	return isTransportFailure(err)
+}
+
+// isTransportFailure classifies network and timeout errors by type.
+func isTransportFailure(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, transport.ErrClosed) || errors.Is(err, transport.ErrCommandTimeout) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
 		return true
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	var ue *url.Error
+	if errors.As(err, &ue) {
 		return true
 	}
-	return strings.Contains(msg, "timed out") ||
-		strings.Contains(msg, "timeout") ||
-		strings.Contains(msg, "connection reset") ||
-		strings.Contains(msg, "connection refused") ||
-		strings.Contains(msg, "broken pipe") ||
-		strings.Contains(msg, "transport closed") ||
-		strings.Contains(msg, "server status 5") ||
-		strings.Contains(msg, "eof")
+	var ne net.Error
+	return errors.As(err, &ne)
+}
+
+// recoveryContext is a fresh context for the recovery Get Order. The place
+// context may already be done; recovery gets its own budget.
+func recoveryContext(budget time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), budget)
 }
 
 // recoverUnknownPlace queries Get Order by client id after a place that did
-// not finish with a definitive ack. A found row is returned as the place
-// result. Confirmed absence is OrderNotFoundError (caller may retry). A
-// failed query is UnknownOutcomeError and does not place again.
+// not finish with a definitive ack. query owns its context and deadline (see
+// recoveryContext). A found row is returned as the place result (TRIGGERED
+// counts as placed). Confirmed absence is OrderNotFoundError (caller may
+// retry). A failed query is UnknownOutcomeError and does not place again.
 func recoverUnknownPlace(
-	ctx context.Context,
 	clientOrderID string,
 	placeErr error,
-	query func(context.Context, string) (*OrderRow, error),
+	query func(string) (*OrderRow, error),
 ) (*OrderAck, error) {
-	clientOrderID = strings.TrimSpace(clientOrderID)
 	if !isUnknownPlaceOutcome(placeErr) {
 		return nil, placeErr
 	}
 	if clientOrderID == "" {
 		return nil, newUnknownOutcomeError("", placeErr)
 	}
-	row, err := query(ctx, clientOrderID)
+	row, err := query(clientOrderID)
 	if err != nil {
 		if classified := classifyGetOrderErr(err); errors.As(classified, new(*OrderNotFoundError)) {
 			return nil, classified
@@ -135,7 +248,7 @@ func recoverUnknownPlace(
 		return nil, newUnknownOutcomeError(clientOrderID, err)
 	}
 	if row == nil || row.OrderID == "" || row.OrderID == "0" {
-		return nil, newOrderNotFoundError()
+		return nil, newUnknownOutcomeError(clientOrderID, errors.New("Get Order returned no venue order id"))
 	}
 	if row.Status == OrderStatusRejected {
 		if row.RejectReasonCode != nil {
@@ -145,6 +258,41 @@ func recoverUnknownPlace(
 		return nil, newOrderError("order rejected", "REJECTED")
 	}
 	return &OrderAck{OrderID: row.OrderID, Success: true}, nil
+}
+
+// ackHasErrorCode is true when a JSON ack carries a non-zero business or
+// system code. Such an ack is not applied, whatever `success` says.
+func ackHasErrorCode(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case string:
+		s := strings.TrimSpace(x)
+		return s != "" && s != "0"
+	}
+	if num := coerceNumericErrorCode(v); num != nil {
+		return *num != 0
+	}
+	return false
+}
+
+// requestRejectErr turns a non-zero whole-request error_code on a batch ack
+// (mass quote, batch cancel, batch modify) into an OrderError. Nil or zero
+// means the request was accepted; per-leg results then carry the detail.
+func requestRejectErr(code *uint32, rejectText string) error {
+	if code == nil || *code == 0 {
+		return nil
+	}
+	c := int32(*code)
+	return MakeOrderErrorFromCode(&c, rejectText)
+}
+
+// nodeAckRejectErr maps a failed NodeAck to an OrderError.
+func nodeAckRejectErr(ack *NodeAck) error {
+	if ack.ErrorCode != nil && *ack.ErrorCode != 0 {
+		return requestRejectErr(ack.ErrorCode, ack.RejectText)
+	}
+	return MakeOrderErrorFromJSON(ack.RejectText, "")
 }
 
 func classifyGetOrderErr(err error) error {
@@ -160,7 +308,7 @@ func classifyGetOrderErr(err error) error {
 		return newOrderNotFoundError()
 	}
 	var env *rest.EnvelopeError
-	if errors.As(err, &env) && strings.Contains(env.Message, "ORDER_NOT_FOUND") {
+	if errors.As(err, &env) && env.Code == orderNotFoundCode {
 		return newOrderNotFoundError()
 	}
 	return err

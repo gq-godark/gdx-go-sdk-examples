@@ -104,10 +104,14 @@ type MassQuoteLegResult struct {
 }
 
 // MassQuoteAck is the batch-level result of a mass quote: one entry per leg.
+// ErrorCode and RejectText are set when the sequencer rejects the whole
+// request; MassQuote then returns an OrderError.
 type MassQuoteAck struct {
-	Success  bool
-	Sequence string
-	Results  []MassQuoteLegResult
+	Success    bool
+	Sequence   string
+	Results    []MassQuoteLegResult
+	ErrorCode  *uint32
+	RejectText string
 }
 
 // BatchCancelLegResult is the outcome of cancelling one order id in a batch.
@@ -118,10 +122,14 @@ type BatchCancelLegResult struct {
 }
 
 // BatchCancelAck is the batch-level result of a batch cancel.
+// ErrorCode and RejectText are set when the sequencer rejects the whole
+// request; BatchCancel then returns an OrderError.
 type BatchCancelAck struct {
-	Success  bool
-	Sequence string
-	Results  []BatchCancelLegResult
+	Success    bool
+	Sequence   string
+	Results    []BatchCancelLegResult
+	ErrorCode  *uint32
+	RejectText string
 }
 
 // BatchModifyLegResult is the outcome of amending one resting order in a batch.
@@ -186,6 +194,9 @@ type OrderUpdate struct {
 	// TradingFee is an exact decimal string, including a leading minus for maker
 	// rebates. Empty when the proto field is absent.
 	TradingFee string
+	// TriggeredOrderID is the venue id of the spawned child when a stop
+	// parent becomes TRIGGERED. Empty when absent.
+	TriggeredOrderID string
 }
 
 // PositionUpdate is a push frame describing a single position delta (fill,
@@ -260,6 +271,9 @@ type OrderRow struct {
 	TradingFee        string
 	TerminalTimestamp *uint64
 	ClientOrderID     string
+	// TriggeredOrderID is the venue id of the child order on a TRIGGERED
+	// stop parent. Empty when absent.
+	TriggeredOrderID string
 }
 
 // OpenOrderRow is one resting order within an OpenOrdersSnapshot.

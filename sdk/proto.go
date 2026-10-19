@@ -269,7 +269,11 @@ func BuildPlaceOrderRequest(
 	if options.SlippageBps != nil {
 		place.SlippageBps = options.SlippageBps
 	}
-	if id := strings.TrimSpace(options.ClientOrderID); id != "" {
+	id, err := normalizeClientOrderID(options.ClientOrderID)
+	if err != nil {
+		return nil, err
+	}
+	if id != "" {
 		place.ClientOrderId = &id
 	}
 
@@ -437,9 +441,13 @@ func BuildGetAccountRequest(userUUID, correlationID []byte) ([]byte, error) {
 }
 
 // BuildGetOrderRequest serializes a bare GetOrderRequest. Exactly one of
-// orderID (non-zero) or clientOrderID selects the order.
+// orderID (non-zero) or clientOrderID selects the order. A present
+// clientOrderID must be 1-64 chars of [A-Za-z0-9_-] after trimming.
 func BuildGetOrderRequest(userUUID, correlationID []byte, orderID uint64, clientOrderID string) ([]byte, error) {
-	clientOrderID = strings.TrimSpace(clientOrderID)
+	clientOrderID, err := normalizeClientOrderID(clientOrderID)
+	if err != nil {
+		return nil, err
+	}
 	hasID := orderID != 0
 	hasClient := clientOrderID != ""
 	if hasID == hasClient {
@@ -574,6 +582,9 @@ func orderRowFromProto(row *sequencerpb.OrderRow) *OrderRow {
 	if row.TerminalTimestamp != nil {
 		v := row.GetTerminalTimestamp()
 		out.TerminalTimestamp = &v
+	}
+	if row.TriggeredOrderId != nil {
+		out.TriggeredOrderID = strconv.FormatUint(row.GetTriggeredOrderId(), 10)
 	}
 	return out
 }
@@ -1062,11 +1073,15 @@ func ParseMassQuoteAck(data []byte) (*MassQuoteAck, bool, error) {
 		})
 	}
 	return &MassQuoteAck{
-		Success:  success,
-		Sequence: fmt.Sprintf("%d", a.Sequence),
-		Results:  results,
+		Success:    success && !nonZeroCode(a.ErrorCode),
+		Sequence:   fmt.Sprintf("%d", a.Sequence),
+		Results:    results,
+		ErrorCode:  a.ErrorCode,
+		RejectText: a.GetRejectText(),
 	}, true, nil
 }
+
+func nonZeroCode(code *uint32) bool { return code != nil && *code != 0 }
 
 // ParseBatchCancelAck decodes a BatchCancelAck (legacy wrapper or direct message).
 func ParseBatchCancelAck(data []byte) (*BatchCancelAck, bool, error) {
@@ -1091,9 +1106,11 @@ func ParseBatchCancelAck(data []byte) (*BatchCancelAck, bool, error) {
 		})
 	}
 	return &BatchCancelAck{
-		Success:  success,
-		Sequence: fmt.Sprintf("%d", a.Sequence),
-		Results:  results,
+		Success:    success && !nonZeroCode(a.ErrorCode),
+		Sequence:   fmt.Sprintf("%d", a.Sequence),
+		Results:    results,
+		ErrorCode:  a.ErrorCode,
+		RejectText: a.GetRejectText(),
 	}, true, nil
 }
 
@@ -1486,7 +1503,7 @@ func ParseBatchModifyAck(data []byte) (*BatchModifyAck, bool, error) {
 		})
 	}
 	return &BatchModifyAck{
-		Success:    success && a.ErrorCode == nil,
+		Success:    success && !nonZeroCode(a.ErrorCode),
 		Sequence:   fmt.Sprintf("%d", a.Sequence),
 		Results:    results,
 		ErrorCode:  a.ErrorCode,
@@ -1555,6 +1572,9 @@ func ParseOrderUpdate(data []byte) (*OrderUpdate, error) {
 	}
 	if msg.TradingFee != nil {
 		out.TradingFee = *msg.TradingFee
+	}
+	if msg.TriggeredOrderId != nil {
+		out.TriggeredOrderID = strconv.FormatUint(*msg.TriggeredOrderId, 10)
 	}
 	return out, nil
 }

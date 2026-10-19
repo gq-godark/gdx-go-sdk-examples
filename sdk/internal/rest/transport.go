@@ -30,8 +30,8 @@ func (e *EnvelopeError) Error() string {
 	return fmt.Sprintf("rest envelope error code=%d message=%q", e.Code, e.Message)
 }
 
-// StatusError is an HTTP response that is not 2xx. Status 408 and 5xx on
-// place are an unknown outcome.
+// StatusError is an HTTP response that is not 2xx. Status 408, 500, 502,
+// 503, and 504 on place are an unknown outcome.
 type StatusError struct {
 	Status int
 	Method string
@@ -54,7 +54,8 @@ type Transport struct {
 }
 
 // New returns a Transport rooted at base (e.g. "https://api.godark-dex.com").
-// Pass nil for client to use a default 30s-timeout http.Client.
+// Pass nil for client to use a default 45s-timeout http.Client. Edge REST
+// place returns 408 at about 30s, so the client must outlast it.
 func New(base string, client *http.Client) *Transport {
 	if client == nil {
 		client = &http.Client{Timeout: 45 * time.Second}

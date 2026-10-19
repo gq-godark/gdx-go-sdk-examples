@@ -147,6 +147,11 @@ type ClientConfig struct {
 	// running against a non-prod edge with a custom symbol set.
 	SymbolMap map[string]int64
 
+	// DefaultSymbol is the header symbol for Get Order when no order symbol
+	// is known. Empty uses BTC-USDC-PERP when present, else the lowest id in
+	// SymbolMap.
+	DefaultSymbol string
+
 	// Transport tunes WebSocket transport behaviour (TLS, timeouts, etc.).
 	// Zero-value defaults are reasonable.
 	Transport transport.Config
@@ -224,8 +229,12 @@ type GodarkClient struct {
 	baseURL         string
 	fallbackAccount string
 	symbolMap       map[string]int64
+	defaultSymbol   string
 	instrumentDecs  map[string]InstrumentDecimals
 	bufSize         int
+	// commandTimeout is the budget for each step of place recovery
+	// (reconnect wait, then Get Order).
+	commandTimeout time.Duration
 
 	transport *transport.Transport
 	session   *session.CryptoSession
@@ -238,7 +247,9 @@ type GodarkClient struct {
 	accountID      string
 	loginSessionID string
 	tokenExpiresAt string
-	connected   bool
+	connected      bool
+	// sessionSeqs keeps the last maxSessionSeqs encrypted-push session_seq
+	// values for live diagnostics.
 	sessionSeqs []uint64
 
 	// per-stream queues + callbacks
@@ -323,10 +334,11 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 		cfg.Transport.HTTPClient = cfg.HTTPClient
 	}
 
-	terminalTimeout := 30 * time.Second
+	commandTimeout := 30 * time.Second
 	if cfg.Transport.CommandTimeout > 0 {
-		terminalTimeout = cfg.Transport.CommandTimeout
+		commandTimeout = cfg.Transport.CommandTimeout
 	}
+	terminalTimeout := commandTimeout
 	if cfg.PlaceOrderTerminalTimeout != nil {
 		if *cfg.PlaceOrderTerminalTimeout <= 0 {
 			return nil, errors.New("PlaceOrderTerminalTimeout must be greater than 0")
@@ -343,8 +355,10 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 		baseURL:                 baseURL,
 		fallbackAccount:         fallbackAccount,
 		symbolMap:               symbolMap,
+		defaultSymbol:           strings.TrimSpace(cfg.DefaultSymbol),
 		instrumentDecs:          make(map[string]InstrumentDecimals),
 		bufSize:                 bufSize,
+		commandTimeout:          commandTimeout,
 		placeTerminalTimeout:    terminalTimeout,
 		hpkeStaticKey:           resolveHpkeStaticPublicKey(cfg.HpkeStaticPublicKeyHex, pinEnv),
 		session:                 &session.CryptoSession{},
@@ -546,25 +560,53 @@ func (c *GodarkClient) Disconnect() error {
 	return c.disconnectInternal()
 }
 
-// Logout sends docs op logout when the socket is up, then closes it.
+// Logout sends docs op logout when the socket is up, then closes the socket.
+// The socket is closed even when logout fails. A send failure or an edge
+// reject is returned. Logout on a closed client, or on the legacy wire (no
+// logout op), only closes.
 func (c *GodarkClient) Logout(ctx context.Context) error {
 	c.mu.Lock()
 	connected := c.connected
 	c.intentionalClose = true
 	c.mu.Unlock()
+	var logoutErr error
 	if connected && c.transport.UseDocsWire() {
-		_, _ = c.transport.SendCommand(ctx, map[string]any{
+		reply, err := c.transport.SendCommand(ctx, map[string]any{
 			"id":   uuid.NewString(),
 			"op":   "logout",
 			"args": map[string]any{},
 		})
+		switch {
+		case err != nil:
+			logoutErr = wrapConnectionError(fmt.Errorf("logout: %w", err))
+		case reply["type"] == "error":
+			msg, _ := reply["message"].(string)
+			logoutErr = newSessionError("logout rejected: " + msg)
+		}
 	}
-	return c.Disconnect()
+	_ = c.Disconnect()
+	return logoutErr
 }
 
-// SessionSeqs returns encrypted-push session_seq values in arrival order.
-// Zero values are omitted.
-func (c *GodarkClient) SessionSeqs() []uint64 {
+// maxSessionSeqs bounds the session_seq diagnostic buffer.
+const maxSessionSeqs = 1024
+
+func (c *GodarkClient) recordSessionSeq(seq uint64) {
+	if seq == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.sessionSeqs) >= maxSessionSeqs {
+		n := copy(c.sessionSeqs, c.sessionSeqs[len(c.sessionSeqs)-maxSessionSeqs+1:])
+		c.sessionSeqs = c.sessionSeqs[:n]
+	}
+	c.sessionSeqs = append(c.sessionSeqs, seq)
+}
+
+// sessionSeqsSnapshot returns the recent encrypted-push session_seq values in
+// arrival order (at most maxSessionSeqs).
+func (c *GodarkClient) sessionSeqsSnapshot() []uint64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	out := make([]uint64, len(c.sessionSeqs))
@@ -620,6 +662,10 @@ type PlaceOrderRequest struct {
 // and msg / reject text. Confirmation Ack returns after the fast ack; callers
 // must consume OrderUpdates themselves. The transport serializes command sends.
 func (c *GodarkClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*OrderAck, error) {
+	clientOrderID, err := placeClientOrderID(req, "")
+	if err != nil {
+		return nil, fmt.Errorf("PlaceOrder: %w", err)
+	}
 	if err := c.ensureReady(); err != nil {
 		return nil, err
 	}
@@ -654,7 +700,6 @@ func (c *GodarkClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*
 		return nil, err
 	}
 
-	clientOrderID := placeClientOrderID(req, "")
 	plaintext, err := BuildPlaceOrderRequest(
 		uint64(symbolID),
 		req.Side, req.OrderType,
@@ -680,7 +725,9 @@ func (c *GodarkClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*
 	ack, err := c.sendEncryptedOrder(ctx, "place", uint64(symbolID), plaintext, corrID)
 	if err != nil {
 		c.cancelPlaceOutcomeWaiter(waiter)
-		return recoverUnknownPlace(ctx, clientOrderID, err, c.GetOrderByClientID)
+		return recoverUnknownPlace(clientOrderID, err, func(coid string) (*OrderRow, error) {
+			return c.recoveryGetOrder(coid, req.Symbol)
+		})
 	}
 	if waiter != nil {
 		update, waitErr := c.awaitPlaceOutcome(ctx, ack.OrderID, waiter)
@@ -719,19 +766,18 @@ func (c *GodarkClient) CancelOrder(ctx context.Context, orderID string, symbol s
 }
 
 // CancelOrderByClientID loads the private order by client id, then cancels
-// the venue order id from that row.
+// the venue order id on the row's symbol. symbol is kept for source
+// compatibility and is ignored. A terminal row (FILLED, CANCELLED, REJECTED,
+// TRIGGERED) returns OrderError ORDER_NOT_CANCELLABLE and sends no cancel.
 func (c *GodarkClient) CancelOrderByClientID(ctx context.Context, clientOrderID, symbol string) (*OrderAck, error) {
+	_ = symbol
 	row, err := c.GetOrderByClientID(ctx, clientOrderID)
 	if err != nil {
 		return nil, err
 	}
-	symbolID, err := cancelSymbolID(symbol, row.SymbolID, c.resolveSymbol)
+	oid, symbolID, err := cancellableRow(row)
 	if err != nil {
 		return nil, err
-	}
-	oid, err := strconv.ParseUint(row.OrderID, 10, 64)
-	if err != nil || oid == 0 {
-		return nil, newOrderNotFoundError()
 	}
 	return c.cancelOrderID(ctx, oid, symbolID)
 }
@@ -754,20 +800,99 @@ func (c *GodarkClient) GetOrder(ctx context.Context, orderID string) (*OrderRow,
 	if err != nil || oid == 0 {
 		return nil, fmt.Errorf("GetOrder: order_id must be a non-zero decimal")
 	}
-	return c.queryOrder(ctx, oid, "")
+	return c.queryOrder(ctx, oid, "", "")
 }
 
 // GetOrderByClientID decrypts Get Order with client_order_id set and order_id unset.
+// clientOrderID is trimmed and must be 1-64 chars of [A-Za-z0-9_-].
 func (c *GodarkClient) GetOrderByClientID(ctx context.Context, clientOrderID string) (*OrderRow, error) {
-	clientOrderID = strings.TrimSpace(clientOrderID)
-	if clientOrderID == "" {
-		return nil, errors.New("GetOrderByClientID: client_order_id is required")
+	coid, err := requireClientOrderID(clientOrderID)
+	if err != nil {
+		return nil, fmt.Errorf("GetOrderByClientID: %w", err)
 	}
-	return c.queryOrder(ctx, 0, clientOrderID)
+	return c.queryOrder(ctx, 0, coid, "")
 }
 
-func (c *GodarkClient) queryOrder(ctx context.Context, orderID uint64, clientOrderID string) (*OrderRow, error) {
+// recoveryGetOrder runs Get Order by client id after an unknown place. When
+// the socket dropped and auto-reconnect is on, it waits for the reconnect
+// first. The wait and the query each get a fresh commandTimeout budget; the
+// place context is not reused.
+func (c *GodarkClient) recoveryGetOrder(clientOrderID, symbol string) (*OrderRow, error) {
+	waitCtx, cancelWait := recoveryContext(c.commandTimeout)
+	err := c.waitReadyForRecovery(waitCtx)
+	cancelWait()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := recoveryContext(c.commandTimeout)
+	defer cancel()
+	for {
+		row, err := c.queryOrder(ctx, 0, clientOrderID, symbol)
+		if err == nil || !c.retryRecoveryQuery(err) {
+			return row, err
+		}
+		// The socket dropped again (or the old one was still closing): wait
+		// for the next session inside the same query budget.
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(50 * time.Millisecond):
+		}
+		if waitErr := c.waitReadyForRecovery(ctx); waitErr != nil {
+			return nil, err
+		}
+	}
+}
+
+func (c *GodarkClient) autoReconnectActive() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.disableAutoReconnect && !c.intentionalClose
+}
+
+func (c *GodarkClient) recoveryReady() bool {
+	return c.ensureReady() == nil && c.transport.IsConnected()
+}
+
+func (c *GodarkClient) retryRecoveryQuery(err error) bool {
+	if !c.autoReconnectActive() {
+		return false
+	}
+	var ce *ConnectionError
+	var se *SessionError
+	return errors.As(err, &ce) || errors.As(err, &se)
+}
+
+func (c *GodarkClient) waitReadyForRecovery(ctx context.Context) error {
+	if c.recoveryReady() {
+		return nil
+	}
+	if !c.autoReconnectActive() {
+		return newConnectionError("disconnected and auto-reconnect is off")
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return newConnectionError("reconnect did not finish before the recovery deadline")
+		case <-ticker.C:
+			if c.recoveryReady() {
+				return nil
+			}
+			if !c.autoReconnectActive() {
+				return newConnectionError("client closed during place recovery")
+			}
+		}
+	}
+}
+
+func (c *GodarkClient) queryOrder(ctx context.Context, orderID uint64, clientOrderID, symbolHint string) (*OrderRow, error) {
 	if err := c.ensureReady(); err != nil {
+		return nil, err
+	}
+	symbolID, err := querySymbolID(c.symbolMap, c.defaultSymbol, symbolHint)
+	if err != nil {
 		return nil, err
 	}
 	corrID := newCorrelationID()
@@ -775,7 +900,6 @@ func (c *GodarkClient) queryOrder(ctx context.Context, orderID uint64, clientOrd
 	if err != nil {
 		return nil, err
 	}
-	symbolID := tradingHeaderSymbolID(c.symbolMap)
 	resp, err := c.sendEncryptedCommand(ctx, "get_order", symbolID, plaintext, corrID)
 	if err != nil {
 		return nil, classifyGetOrderErr(err)
@@ -1396,6 +1520,7 @@ func (c *GodarkClient) sendEncryptedCommandEx(ctx context.Context, requestType s
 		return nil, newSessionError("encrypted command requires non-zero correlation_id")
 	}
 
+	prepared := false
 	resp, err := c.transport.SendBinaryCommand(ctx, corrKey, func() ([]byte, error) {
 		nonceCounter := c.session.NextNonce()
 		aad, err := BuildOrderHeaderAADWithConn(c.accountBytes(), symbolID, requestType, nonceCounter, bodyLength, correlationID, c.connectionID())
@@ -1420,17 +1545,23 @@ func (c *GodarkClient) sendEncryptedCommandEx(ctx context.Context, requestType s
 			ConnId:        c.connectionID(),
 		}
 		req := wire.EncryptedOrderRequest(header, ciphertext)
-		return wire.EncodeEncryptedOrder(req)
+		frame, err := wire.EncodeEncryptedOrder(req)
+		prepared = err == nil
+		return frame, err
 	})
 	if err != nil {
-		var to *TimeoutError
-		if errors.As(err, &to) {
+		switch {
+		case !prepared:
+			// Local build / encrypt failure: nothing was sent.
+			return nil, err
+		case errors.Is(err, transport.ErrNotConnected):
+			return nil, newNotSentError(err.Error())
+		case errors.Is(err, transport.ErrCommandTimeout):
+			return nil, newTimeoutError(err.Error())
+		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 			return nil, err
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
-		}
-		return nil, newConnectionError(err.Error())
+		return nil, wrapConnectionError(err)
 	}
 	return resp, nil
 }
@@ -1443,7 +1574,7 @@ func (c *GodarkClient) parseOrderResponse(msg transport.Message) (*OrderAck, err
 		ec, _ := msg["error_code"].(string)
 		return nil, MakeOrderErrorFromJSON(errMsg, ec)
 	case "ack":
-		if v, _ := msg["success"].(bool); !v {
+		if v, _ := msg["success"].(bool); !v || ackHasErrorCode(msg["error_code"]) {
 			rejectText := stringValue(msg["reject_text"])
 			rawCode := msg["error_code"]
 			if num := coerceNumericErrorCode(rawCode); num != nil {
@@ -1622,7 +1753,10 @@ func (c *GodarkClient) MassQuote(ctx context.Context, symbol string, legs []Mass
 		return nil, err
 	}
 	if !ok {
-		return nil, newOrderError("expected mass_quote_ack inside encrypted push", "")
+		return nil, unexpectedBatchReply(pt, "expected mass_quote_ack inside encrypted push")
+	}
+	if err := requestRejectErr(ack.ErrorCode, ack.RejectText); err != nil {
+		return nil, err
 	}
 	return ack, nil
 }
@@ -1684,7 +1818,10 @@ func (c *GodarkClient) BatchCancel(ctx context.Context, symbol string, orderIDs 
 		return nil, err
 	}
 	if !ok {
-		return nil, newOrderError("expected batch_cancel_ack inside encrypted push", "")
+		return nil, unexpectedBatchReply(pt, "expected batch_cancel_ack inside encrypted push")
+	}
+	if err := requestRejectErr(ack.ErrorCode, ack.RejectText); err != nil {
+		return nil, err
 	}
 	return ack, nil
 }
@@ -1725,23 +1862,25 @@ func (c *GodarkClient) BatchModify(ctx context.Context, symbol string, legs []Ba
 		return nil, err
 	}
 	if !ok {
-		na, isAck, err := ParseNodeResponseAck(pt)
-		if err != nil {
-			return nil, err
-		}
-		if isAck && !na.Success {
-			code := ""
-			if na.ErrorCode != nil {
-				code = strconv.FormatUint(uint64(*na.ErrorCode), 10)
-			}
-			return nil, newOrderError(na.RejectText, code)
-		}
-		return nil, newOrderError("expected batch_modify_ack inside encrypted push", "")
+		return nil, unexpectedBatchReply(pt, "expected batch_modify_ack inside encrypted push")
 	}
-	if ack.ErrorCode != nil {
-		return nil, newOrderError(ack.RejectText, strconv.FormatUint(uint64(*ack.ErrorCode), 10))
+	if err := requestRejectErr(ack.ErrorCode, ack.RejectText); err != nil {
+		return nil, err
 	}
 	return ack, nil
+}
+
+// unexpectedBatchReply handles a batch reply body that is not the expected
+// batch ack. A failed plain ack is the venue's whole-request reject.
+func unexpectedBatchReply(pt []byte, unexpected string) error {
+	na, isAck, err := ParseNodeResponseAck(pt)
+	if err != nil {
+		return err
+	}
+	if isAck && !na.Success {
+		return nodeAckRejectErr(na)
+	}
+	return newOrderError(unexpected, "")
 }
 
 func (c *GodarkClient) parseCountAckResponse(msg transport.Message, messageType string) (*CountAck, error) {
@@ -1767,7 +1906,7 @@ func (c *GodarkClient) parseCountAckResponse(msg transport.Message, messageType 
 		}
 		return nil, newOrderError(fmt.Sprintf("expected %s inside encrypted push", messageType), "")
 	}
-	if ack.ErrorCode != nil {
+	if nonZeroCode(ack.ErrorCode) {
 		code := int32(*ack.ErrorCode)
 		return nil, MakeOrderErrorFromCode(&code, ack.RejectText)
 	}
@@ -1797,7 +1936,7 @@ func (c *GodarkClient) parseTpslAckResponse(msg transport.Message) (*TpslAck, er
 		}
 		return nil, newOrderError("expected tpsl_ack inside encrypted push", "")
 	}
-	if ack.ErrorCode != nil {
+	if nonZeroCode(ack.ErrorCode) {
 		code := int32(*ack.ErrorCode)
 		return nil, MakeOrderErrorFromCode(&code, ack.RejectText)
 	}
@@ -1828,11 +1967,7 @@ func (c *GodarkClient) dispatchFundingRateUpdate(u *FundingRateUpdate) {
 }
 
 func (c *GodarkClient) dispatchEncryptedPush(msg transport.Message) {
-	if seq := coerceUint64(msg["session_seq"]); seq != 0 {
-		c.mu.Lock()
-		c.sessionSeqs = append(c.sessionSeqs, seq)
-		c.mu.Unlock()
-	}
+	c.recordSessionSeq(coerceUint64(msg["session_seq"]))
 	ctB64, _ := msg["encrypted_body"].(string)
 	ct, err := base64.StdEncoding.DecodeString(ctB64)
 	if err != nil {
@@ -1909,7 +2044,8 @@ func isTerminalPlaceUpdate(update *OrderUpdate) bool {
 	}
 	return update.Status == OrderStatusRejected ||
 		update.Status == OrderStatusFilled ||
-		update.Status == OrderStatusCancelled
+		update.Status == OrderStatusCancelled ||
+		update.Status == OrderStatusTriggered
 }
 
 func (c *GodarkClient) registerPlaceOutcomeWaiter() *placeOutcomeWaiter {
@@ -2089,10 +2225,10 @@ func (c *GodarkClient) ensureReady() error {
 	account := c.account
 	c.mu.RUnlock()
 	if !connected {
-		return newConnectionError("not connected")
+		return newNotSentError("not connected")
 	}
 	if account == "" {
-		return newConnectionError("not authenticated")
+		return newNotSentError("not authenticated")
 	}
 	if !c.session.IsEstablished() {
 		return newSessionError("HPKE session not established")

@@ -69,10 +69,36 @@ func newOrderError(msg, errorCode string, userMessage ...string) *OrderError {
 }
 
 // ConnectionError is returned on WebSocket transport-level failures.
-type ConnectionError struct{ baseError }
+type ConnectionError struct {
+	baseError
+	// notSent is true when the command never reached the socket.
+	notSent bool
+	cause   error
+}
 
 func newConnectionError(msg string) *ConnectionError {
-	return &ConnectionError{baseError{Kind: "ConnectionError", Message: msg}}
+	return &ConnectionError{baseError: baseError{Kind: "ConnectionError", Message: msg}}
+}
+
+// newNotSentError is a connection failure before the command was written.
+// A place that fails this way is definitive: nothing reached the venue.
+func newNotSentError(msg string) *ConnectionError {
+	e := newConnectionError(msg)
+	e.notSent = true
+	return e
+}
+
+func wrapConnectionError(cause error) *ConnectionError {
+	e := newConnectionError(cause.Error())
+	e.cause = cause
+	return e
+}
+
+func (e *ConnectionError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
 }
 
 // EncryptionError is returned when AES-GCM encryption or decryption fails.
