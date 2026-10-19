@@ -1172,7 +1172,7 @@ func (x *GetAccountRequest) GetCorrelationId() []byte {
 // the mapping for 24 h after the order is terminal. A duplicate place with
 // the same (account, client_order_id) returns the original order and does
 // not create a second order. After a rejection the id is free: Get Order
-// reads the rejection until a new place reuses the id.
+// reads the rejection until a new place reuses the id or 24 h pass.
 type GetOrderRequest struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Account []byte                 `protobuf:"bytes,1,opt,name=account,proto3" json:"account,omitempty"`
@@ -1246,35 +1246,38 @@ func (x *GetOrderRequest) GetClientOrderId() string {
 // Private order for the authenticated owner. Working, parked, and retained
 // terminal orders share this row. Field numbers 1–24 match `OpenOrderRow`.
 type OrderRow struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	OrderId           uint64                 `protobuf:"varint,1,opt,name=order_id,json=orderId,proto3" json:"order_id,omitempty"`
-	SymbolId          uint64                 `protobuf:"varint,2,opt,name=symbol_id,json=symbolId,proto3" json:"symbol_id,omitempty"`
-	Side              v1.Side                `protobuf:"varint,3,opt,name=side,proto3,enum=gdx.common.v1.Side" json:"side,omitempty"`
-	OrderType         v1.OrderType           `protobuf:"varint,4,opt,name=order_type,json=orderType,proto3,enum=gdx.common.v1.OrderType" json:"order_type,omitempty"`
-	Price             string                 `protobuf:"bytes,5,opt,name=price,proto3" json:"price,omitempty"`
-	Quantity          string                 `protobuf:"bytes,6,opt,name=quantity,proto3" json:"quantity,omitempty"`
-	FilledQty         string                 `protobuf:"bytes,7,opt,name=filled_qty,json=filledQty,proto3" json:"filled_qty,omitempty"`
-	RemainingQty      string                 `protobuf:"bytes,8,opt,name=remaining_qty,json=remainingQty,proto3" json:"remaining_qty,omitempty"`
-	OrderStatus       v1.OrderStatus         `protobuf:"varint,9,opt,name=order_status,json=orderStatus,proto3,enum=gdx.common.v1.OrderStatus" json:"order_status,omitempty"`
-	TimeInForce       v1.TimeInForce         `protobuf:"varint,10,opt,name=time_in_force,json=timeInForce,proto3,enum=gdx.common.v1.TimeInForce" json:"time_in_force,omitempty"`
-	Leverage          uint32                 `protobuf:"varint,11,opt,name=leverage,proto3" json:"leverage,omitempty"`
-	Timestamp         uint64                 `protobuf:"varint,12,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
-	CorrelationId     []byte                 `protobuf:"bytes,13,opt,name=correlation_id,json=correlationId,proto3" json:"correlation_id,omitempty"`
-	ExpiryTime        *uint64                `protobuf:"varint,14,opt,name=expiry_time,json=expiryTime,proto3,oneof" json:"expiry_time,omitempty"`
-	ReduceOnly        bool                   `protobuf:"varint,15,opt,name=reduce_only,json=reduceOnly,proto3" json:"reduce_only,omitempty"`
-	PostOnly          bool                   `protobuf:"varint,16,opt,name=post_only,json=postOnly,proto3" json:"post_only,omitempty"`
-	TakeProfit        *string                `protobuf:"bytes,17,opt,name=take_profit,json=takeProfit,proto3,oneof" json:"take_profit,omitempty"`
-	StopLoss          *string                `protobuf:"bytes,18,opt,name=stop_loss,json=stopLoss,proto3,oneof" json:"stop_loss,omitempty"`
-	TpslStatus        *v1.TpslStatus         `protobuf:"varint,20,opt,name=tpsl_status,json=tpslStatus,proto3,enum=gdx.common.v1.TpslStatus,oneof" json:"tpsl_status,omitempty"`
-	CloseReason       *v1.CloseReason        `protobuf:"varint,21,opt,name=close_reason,json=closeReason,proto3,enum=gdx.common.v1.CloseReason,oneof" json:"close_reason,omitempty"`
-	PegOffsetBps      *int32                 `protobuf:"zigzag32,23,opt,name=peg_offset_bps,json=pegOffsetBps,proto3,oneof" json:"peg_offset_bps,omitempty"`
-	TriggerPrice      *string                `protobuf:"bytes,24,opt,name=trigger_price,json=triggerPrice,proto3,oneof" json:"trigger_price,omitempty"`
-	AvgFillPrice      *string                `protobuf:"bytes,25,opt,name=avg_fill_price,json=avgFillPrice,proto3,oneof" json:"avg_fill_price,omitempty"`
-	CancelReason      *v1.CancelReason       `protobuf:"varint,26,opt,name=cancel_reason,json=cancelReason,proto3,enum=gdx.common.v1.CancelReason,oneof" json:"cancel_reason,omitempty"`
-	RejectReasonCode  *uint32                `protobuf:"varint,27,opt,name=reject_reason_code,json=rejectReasonCode,proto3,oneof" json:"reject_reason_code,omitempty"`
-	RealizedPnl       *string                `protobuf:"bytes,28,opt,name=realized_pnl,json=realizedPnl,proto3,oneof" json:"realized_pnl,omitempty"`
-	TradingFee        *string                `protobuf:"bytes,29,opt,name=trading_fee,json=tradingFee,proto3,oneof" json:"trading_fee,omitempty"`
-	TerminalTimestamp *uint64                `protobuf:"varint,30,opt,name=terminal_timestamp,json=terminalTimestamp,proto3,oneof" json:"terminal_timestamp,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Venue order id. Zero only for an admission reject read by client id:
+	// no order was created, status is REJECTED, and the row carries the
+	// request's details and `reject_reason_code`.
+	OrderId           uint64           `protobuf:"varint,1,opt,name=order_id,json=orderId,proto3" json:"order_id,omitempty"`
+	SymbolId          uint64           `protobuf:"varint,2,opt,name=symbol_id,json=symbolId,proto3" json:"symbol_id,omitempty"`
+	Side              v1.Side          `protobuf:"varint,3,opt,name=side,proto3,enum=gdx.common.v1.Side" json:"side,omitempty"`
+	OrderType         v1.OrderType     `protobuf:"varint,4,opt,name=order_type,json=orderType,proto3,enum=gdx.common.v1.OrderType" json:"order_type,omitempty"`
+	Price             string           `protobuf:"bytes,5,opt,name=price,proto3" json:"price,omitempty"`
+	Quantity          string           `protobuf:"bytes,6,opt,name=quantity,proto3" json:"quantity,omitempty"`
+	FilledQty         string           `protobuf:"bytes,7,opt,name=filled_qty,json=filledQty,proto3" json:"filled_qty,omitempty"`
+	RemainingQty      string           `protobuf:"bytes,8,opt,name=remaining_qty,json=remainingQty,proto3" json:"remaining_qty,omitempty"`
+	OrderStatus       v1.OrderStatus   `protobuf:"varint,9,opt,name=order_status,json=orderStatus,proto3,enum=gdx.common.v1.OrderStatus" json:"order_status,omitempty"`
+	TimeInForce       v1.TimeInForce   `protobuf:"varint,10,opt,name=time_in_force,json=timeInForce,proto3,enum=gdx.common.v1.TimeInForce" json:"time_in_force,omitempty"`
+	Leverage          uint32           `protobuf:"varint,11,opt,name=leverage,proto3" json:"leverage,omitempty"`
+	Timestamp         uint64           `protobuf:"varint,12,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	CorrelationId     []byte           `protobuf:"bytes,13,opt,name=correlation_id,json=correlationId,proto3" json:"correlation_id,omitempty"`
+	ExpiryTime        *uint64          `protobuf:"varint,14,opt,name=expiry_time,json=expiryTime,proto3,oneof" json:"expiry_time,omitempty"`
+	ReduceOnly        bool             `protobuf:"varint,15,opt,name=reduce_only,json=reduceOnly,proto3" json:"reduce_only,omitempty"`
+	PostOnly          bool             `protobuf:"varint,16,opt,name=post_only,json=postOnly,proto3" json:"post_only,omitempty"`
+	TakeProfit        *string          `protobuf:"bytes,17,opt,name=take_profit,json=takeProfit,proto3,oneof" json:"take_profit,omitempty"`
+	StopLoss          *string          `protobuf:"bytes,18,opt,name=stop_loss,json=stopLoss,proto3,oneof" json:"stop_loss,omitempty"`
+	TpslStatus        *v1.TpslStatus   `protobuf:"varint,20,opt,name=tpsl_status,json=tpslStatus,proto3,enum=gdx.common.v1.TpslStatus,oneof" json:"tpsl_status,omitempty"`
+	CloseReason       *v1.CloseReason  `protobuf:"varint,21,opt,name=close_reason,json=closeReason,proto3,enum=gdx.common.v1.CloseReason,oneof" json:"close_reason,omitempty"`
+	PegOffsetBps      *int32           `protobuf:"zigzag32,23,opt,name=peg_offset_bps,json=pegOffsetBps,proto3,oneof" json:"peg_offset_bps,omitempty"`
+	TriggerPrice      *string          `protobuf:"bytes,24,opt,name=trigger_price,json=triggerPrice,proto3,oneof" json:"trigger_price,omitempty"`
+	AvgFillPrice      *string          `protobuf:"bytes,25,opt,name=avg_fill_price,json=avgFillPrice,proto3,oneof" json:"avg_fill_price,omitempty"`
+	CancelReason      *v1.CancelReason `protobuf:"varint,26,opt,name=cancel_reason,json=cancelReason,proto3,enum=gdx.common.v1.CancelReason,oneof" json:"cancel_reason,omitempty"`
+	RejectReasonCode  *uint32          `protobuf:"varint,27,opt,name=reject_reason_code,json=rejectReasonCode,proto3,oneof" json:"reject_reason_code,omitempty"`
+	RealizedPnl       *string          `protobuf:"bytes,28,opt,name=realized_pnl,json=realizedPnl,proto3,oneof" json:"realized_pnl,omitempty"`
+	TradingFee        *string          `protobuf:"bytes,29,opt,name=trading_fee,json=tradingFee,proto3,oneof" json:"trading_fee,omitempty"`
+	TerminalTimestamp *uint64          `protobuf:"varint,30,opt,name=terminal_timestamp,json=terminalTimestamp,proto3,oneof" json:"terminal_timestamp,omitempty"`
 	// Bot client id echoed from place, when the order had one.
 	ClientOrderId *string `protobuf:"bytes,31,opt,name=client_order_id,json=clientOrderId,proto3,oneof" json:"client_order_id,omitempty"`
 	// Set on a TRIGGERED stop parent: venue id of the spawned child.

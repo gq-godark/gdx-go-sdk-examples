@@ -247,7 +247,7 @@ func recoverUnknownPlace(
 		}
 		return nil, newUnknownOutcomeError(clientOrderID, err)
 	}
-	if row == nil || row.OrderID == "" || row.OrderID == "0" {
+	if row == nil {
 		return nil, newUnknownOutcomeError(clientOrderID, errors.New("Get Order returned no venue order id"))
 	}
 	if row.Status == OrderStatusRejected {
@@ -256,6 +256,9 @@ func recoverUnknownPlace(
 			return nil, MakeOrderErrorFromCode(&code, "")
 		}
 		return nil, newOrderError("order rejected", "REJECTED")
+	}
+	if row.OrderID == "" || row.OrderID == "0" {
+		return nil, newUnknownOutcomeError(clientOrderID, errors.New("Get Order returned no venue order id"))
 	}
 	return &OrderAck{OrderID: row.OrderID, Success: true}, nil
 }

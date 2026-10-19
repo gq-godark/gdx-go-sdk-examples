@@ -486,7 +486,7 @@ func orderRowFromGetOrderReply(plaintext []byte) (*OrderRow, error) {
 		return nil, err
 	}
 	row := reply.GetOrder()
-	if row == nil || row.GetOrderId() == 0 {
+	if row == nil || (row.GetOrderId() == 0 && row.GetOrderStatus() != commonpb.OrderStatus_ORDER_STATUS_REJECTED) {
 		return nil, fmt.Errorf("malformed Get Order reply: missing venue order")
 	}
 	return orderRowFromProto(row), nil
