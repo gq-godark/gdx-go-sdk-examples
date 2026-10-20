@@ -55,7 +55,7 @@ Lifecycle:
 ```go
 ctx := context.Background()
 if err := client.Connect(ctx); err != nil { ... }   // signed GET /ws/v1 login, then HPKE
-defer client.Disconnect()
+defer client.Disconnect()                            // does not cancel resting orders
 
 account := client.Account() // authenticated Solana account, base58
 ```
@@ -80,6 +80,12 @@ fmt.Printf("connected account=%s\n", restClient.Account())
 ```
 
 Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with Ed25519 and sends `api_key`, timestamp, and signature. REST does not mint an access token. Each protected REST request is signed the same way over `{timestamp}{METHOD}{path}{body}`, with headers `API-Key`, `API-Timestamp`, and `API-Signature`. Public `GET /api/v1/time`, `/api/v1/instruments`, and `/api/v1/rate-limits` stay unsigned. The edge allows 5 seconds of clock skew.
+
+The API key is a key id (`gdk_` + 32 hex) and an Ed25519 PKCS#8 PEM private
+key. `PrivateKey` takes the PEM text or a file path. When `PrivateKey` is
+empty, the SDK reads `GODARK_PRIVATE_KEY` / `GDX_PRIVATE_KEY`, then
+`GODARK_PRIVATE_KEY_PATH` / `GDX_PRIVATE_KEY_PATH`. There is no API secret
+and no passphrase. Do not commit the private key.
 
 The REST client supports place / modify / cancel, mass-quote, batch cancel /
 modify, leverage updates, encrypted open-order / position / account snapshots,
@@ -153,6 +159,32 @@ only on `MARKET` and `STOP_MARKET`. Omit it (nil) to use the venue max walk
 cap. `PEG` (`PegOffsetBps`) is incompatible with post-only. Set
 `ClientOrderID` on the encrypted place. The sequencer owns the live mapping. Query by that id before retrying an unknown place, then cancel the venue order id.
 
+**Admission:** a price must be a multiple of the instrument `tick_size` and a
+quantity a multiple of `lot_size` (read both from `GET /api/v1/instruments`;
+localnet ticks are BTC 0.5, ETH 0.05, SOL 0.01). Instrument `status` can be
+`active`, `halt`, `prelaunch`, `post_only`, or `reduce_only`.
+
+### Client order ids and place recovery
+
+  - A present `ClientOrderID` is trimmed and must be 1-64 characters of
+    `[A-Za-z0-9_-]`. A blank or invalid id is an error before any send.
+  - A live, filled, or cancelled order locks its id for 24 hours. A
+    duplicate place returns the original order.
+  - An admission reject does not lock the id. `GetOrderByClientID` returns
+    a row with `OrderID` `"0"`, status `REJECTED`, and `RejectReasonCode`
+    until a new place reuses the id.
+  - A fired stop updates the parent to `TRIGGERED`; `TriggeredOrderID` is
+    the child venue id.
+  - `CancelOrderByClientID` cancels on the row's symbol and refuses a
+    FILLED, CANCELLED, REJECTED, or TRIGGERED row (`ORDER_NOT_CANCELLABLE`).
+  - A place that times out, gets HTTP 408 / 500 / 502 / 503 / 504, or
+    loses the connection has an unknown outcome. With a client id, the SDK
+    runs Get Order by that id on a fresh deadline: a row is the place
+    result, a REJECTED row is `*OrderError` with the catalog name,
+    `*OrderNotFoundError` (`PlaceMayRetry(err)`) means safe to place again,
+    and `*UnknownOutcomeError` means do not place again until a query
+    answers. Without a client id the result is `*UnknownOutcomeError`.
+
 Encrypted headers, HPKE info, command bodies, and private pushes use the
 32-byte Solana account returned by login. `ClientConfig.Account` /
 `GODARK_ACCOUNT` is only a fallback for older local edges that omit it.
@@ -196,6 +228,16 @@ reconnect. Read positions from `PositionsSnapshots` after subscribing to
 Default transport heartbeat settings: ping every `30s`, absolute stale timeout
 `120s`, missed-heartbeat limit `2` consecutive intervals without inbound traffic.
 Stale disconnects surface through `OnError` before the socket closes. A disconnect does not cancel resting orders.
+The client answers the edge `{"op":"ping","id":X}` with `{"op":"pong","id":X}`.
+
+### Account summary
+
+`client.AccountSummaries()` / `client.OnAccountSummary(cb)` and REST
+`GetAccount` return `*godark.AccountSummaryUpdate`. `Summary` has
+`CashBalance`, `UnrealizedPnl`, `Equity`, `PositionMargin`, `OrderMargin`,
+`InitialMargin`, `MaintenanceMargin`, `Available`, `Withdrawable`,
+`PendingWithdrawals`, and `RealizedPnl` (decimal strings). A nil `Summary`
+means the venue has not sent totals yet (unknown, not zero).
 
 ## Error handling
 
@@ -217,9 +259,12 @@ Other typed errors you may see:
   - `*godark.ConnectionError`     -- WS or HTTP layer failure
   - `*godark.EncryptionError`     -- crypto path returned an error
   - `*godark.TimeoutError`        -- command exceeded its timeout
+  - `*godark.OrderNotFoundError`  -- Get Order found no such order (2003)
+  - `*godark.UnknownOutcomeError` -- place outcome unknown; do not retry blindly
 
-All five implement the `error` interface; match with `errors.As` /
-`errors.Is`.
+All implement the `error` interface; match with `errors.As` /
+`errors.Is`. A whole-request reject of `MassQuote`, `BatchCancel`, or
+`BatchModify` is `*OrderError` on REST and WebSocket alike.
 
 ## Concurrency
 
@@ -236,7 +281,7 @@ against a non-prod edge with a custom symbol set, pass `SymbolMap` on
 
 ```go
 client, _ := godark.NewClient(godark.ClientConfig{
-    APIKeyID: ..., PrivateKey: ..., Passphrase: ...,
+    APIKeyID: ..., PrivateKey: ...,
     SymbolMap: map[string]int64{
         "BTC-USDC-PERP": 1,
         "ETH-USDC-PERP": 2,

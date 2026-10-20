@@ -8,12 +8,12 @@
 //
 // Environment:
 //
-//	GODARK_API_KEY_ID, GODARK_API_SECRET, GODARK_PASSPHRASE, GODARK_ACCOUNT
-//	(GDX_* aliases are accepted too). Localnet account:
-//	4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM
+//	GODARK_API_KEY_ID, GODARK_PRIVATE_KEY (PEM or path; or
+//	GODARK_PRIVATE_KEY_PATH), GODARK_ACCOUNT (GDX_* aliases are accepted
+//	too). Localnet account: 4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM
 //	GODARK_REST_URL / GDX_REST_URL, or GODARK_EDGE_URL / GDX_EDGE_URL
 //
-// Protected REST is HMAC-signed per request. Connect does not call
+// Protected REST is Ed25519-signed per request. Connect does not call
 // /api/v1/auth/token. Public funding / open-interest / volume GETs are unsigned.
 package main
 
@@ -31,16 +31,15 @@ func main() {
 	envloader.LoadDotenv()
 
 	apiKeyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
-	apiSecret := envloader.First("GODARK_API_SECRET", "GDX_API_SECRET")
-	passphrase := envloader.First("GODARK_PASSPHRASE", "GDX_PASSPHRASE")
+	privateKey := envloader.PrivateKey()
 	account := envloader.First("GODARK_ACCOUNT", "GDX_ACCOUNT")
-	if apiKeyID == "" || apiSecret == "" || passphrase == "" || account == "" {
-		log.Fatal("Set GODARK_API_KEY_ID, GODARK_API_SECRET, GODARK_PASSPHRASE, and GODARK_ACCOUNT (localnet: " + godark.LocalnetAccount + ")")
+	if apiKeyID == "" || privateKey == "" || account == "" {
+		log.Fatal("Set GODARK_API_KEY_ID, GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH), and GODARK_ACCOUNT (localnet: " + godark.LocalnetAccount + ")")
 	}
 
 	cfg := godark.RestClientConfig{
 		APIKeyID:   apiKeyID,
-		PrivateKey: apiSecret,
+		PrivateKey: privateKey,
 		Account:    account,
 		BaseURL: envloader.HTTPOrigin(envloader.First(
 			"GODARK_REST_URL", "GDX_REST_URL", "GODARK_EDGE_URL", "GDX_EDGE_URL",
@@ -88,7 +87,7 @@ func main() {
 	fmt.Printf("rate_limits: schema_version=%v default_vip_tier=%v\n",
 		rateLimits["schema_version"], rateLimits["default_vip_tier"])
 
-	fmt.Println("connecting (HMAC-signed REST; account from GODARK_ACCOUNT)...")
+	fmt.Println("connecting (Ed25519-signed REST; account from GODARK_ACCOUNT)...")
 	if err := client.Connect(ctx); err != nil {
 		log.Fatal(err)
 	}

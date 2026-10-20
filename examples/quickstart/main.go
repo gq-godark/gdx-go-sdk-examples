@@ -1,20 +1,20 @@
 // GoDark Go SDK -- Quickstart Example
 //
 // Place a post-only limit sell at least 500 above the live mark, wait, then
-// cancel that order. Connect mints a REST access token and uses that token
-// for the WebSocket login. Prices and sizes are strings. A bot-generated
-// ClientOrderID is sealed inside the place. A second session queries that
-// id before any retry, then this session cancels the venue order id.
+// cancel that order. Connect signs the WebSocket login with the Ed25519
+// private key. A bot-generated ClientOrderID is sealed inside the place. A
+// second session queries that id before any retry, then this session
+// cancels the venue order id. Disconnect does not cancel resting orders.
 //
 // Prices and sizes are decimal strings only (not float64). The limit is
 // formatted from the live mark (or GDX_LIVE_PRICE / GODARK_E2E_PRICE when
-// set). Size is 0.001.
+// set) and rounded to the instrument tick_size from GET /api/v1/instruments.
+// Size is 0.001 (a multiple of the BTC lot size).
 //
 // Reads credentials from `.env` (or the OS environment):
 //
 //	GODARK_API_KEY_ID=gdk_...   (GDX_API_KEY_ID also accepted)
-//	GODARK_API_SECRET=...
-//	GODARK_PASSPHRASE=...
+//	GODARK_PRIVATE_KEY=<PKCS#8 PEM or file path>  (or GODARK_PRIVATE_KEY_PATH)
 //	GODARK_ACCOUNT=<Solana base58 account>
 //	# GODARK_EDGE_URL=...   (optional; GDX_EDGE_URL also accepted)
 //
@@ -62,23 +62,22 @@ func main() {
 		restCfg.APIKey = legacyKey
 	} else {
 		apiKeyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
-		apiSecret := envloader.First("GODARK_API_SECRET", "GDX_API_SECRET")
-		passphrase := envloader.First("GODARK_PASSPHRASE", "GDX_PASSPHRASE")
-		if apiKeyID == "" || apiSecret == "" || passphrase == "" {
-			log.Fatal("Set GODARK_API_KEY_ID/GODARK_API_SECRET/GODARK_PASSPHRASE or legacy GODARK_API_KEY")
+		privateKey := envloader.PrivateKey()
+		if apiKeyID == "" || privateKey == "" {
+			log.Fatal("Set GODARK_API_KEY_ID and GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH), or legacy GODARK_API_KEY")
 		}
 		cfg.APIKeyID = apiKeyID
-		cfg.PrivateKey = apiSecret
+		cfg.PrivateKey = privateKey
 		restCfg.APIKeyID = apiKeyID
-		restCfg.PrivateKey = apiSecret
+		restCfg.PrivateKey = privateKey
 	}
 
 	ctx := context.Background()
-	mark, err := liveMark(ctx, restCfg, 0)
+	mark, tick, err := liveMark(ctx, restCfg, 0)
 	if err != nil {
 		log.Fatal(err)
 	}
-	sellPx, err := envloader.PostOnlySell(mark)
+	sellPx, err := envloader.PostOnlySell(mark, tick)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -164,14 +163,23 @@ func run(ctx context.Context, client *godark.GodarkClient, cfg godark.ClientConf
 	return 0
 }
 
-func liveMark(ctx context.Context, cfg godark.RestClientConfig, snapshot float64) (float64, error) {
+func liveMark(ctx context.Context, cfg godark.RestClientConfig, snapshot float64) (float64, envloader.Tick, error) {
 	rest, err := godark.NewRestClient(cfg)
 	if err != nil {
-		return 0, err
+		return 0, envloader.Tick{}, err
+	}
+	instruments, err := rest.GetInstruments(ctx)
+	if err != nil {
+		return 0, envloader.Tick{}, fmt.Errorf("GetInstruments: %w", err)
+	}
+	tick, err := envloader.InstrumentTick(instruments, symbol)
+	if err != nil {
+		return 0, envloader.Tick{}, err
 	}
 	oi, err := rest.GetOpenInterest(ctx)
 	if err != nil {
 		oi = nil
 	}
-	return envloader.ResolveMark(snapshot, oi)
+	mark, err := envloader.ResolveMark(snapshot, oi)
+	return mark, tick, err
 }

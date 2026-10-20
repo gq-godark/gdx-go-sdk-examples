@@ -45,9 +45,10 @@ gdx-go-sdk-examples/
 Copy `.env.example` to `.env`. Set values in `.env` or the process environment.
 This file lists names only.
 
-Hosted key-pair auth: `GODARK_API_KEY_ID`, `GODARK_PRIVATE_KEY`,
-`GODARK_PRIVATE_KEY`. WebSocket login signs `GET /ws/v1` and returns the
-account. Protected REST signs every request
+Hosted key-pair auth: `GODARK_API_KEY_ID` and `GODARK_PRIVATE_KEY` (Ed25519
+PKCS#8 PEM text or file path; or `GODARK_PRIVATE_KEY_PATH`). There is no API
+secret and no passphrase. WebSocket login signs `GET /ws/v1` and returns the
+account. Protected REST Ed25519-signs every request
 (`API-Key`, `API-Timestamp`, and `API-Signature`) and does not
 call `/api/v1/auth/token`. REST requires `GODARK_ACCOUNT` because the edge
 does not return a JWT. Localnet account:
@@ -58,10 +59,15 @@ baked in for testnet and devnet).
 ## Localnet (`gdx up`)
 
 Set `GODARK_EDGE_URL`, `GODARK_REST_URL`, `GODARK_ACCOUNT`
-(`4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM` on localnet), the API key
-id/secret/passphrase used to HMAC-sign REST, and `GDX_HPKE_STATIC_PUBLIC_KEY`.
-Legacy `GODARK_API_KEY` is only a WebSocket login token. See the commented
-localnet block in `.env.example`. Do not commit filled-in credentials.
+(`4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM` on localnet), the API key id
+and private key (for example the `key_id` and `private_key` from
+`/internal/dev/api-keys`), and `GDX_HPKE_STATIC_PUBLIC_KEY`. Legacy
+`GODARK_API_KEY` is only a WebSocket login token. See the commented localnet
+block in `.env.example`. Do not commit filled-in credentials.
+
+The trading examples price BTC orders from the live mark, rounded to the
+`tick_size` that `GET /api/v1/instruments` returns (localnet BTC 0.5), with
+size `0.001` (a multiple of the BTC lot size).
 
 ## Local development
 

@@ -38,9 +38,10 @@ environment. This README names the variables and does not include secrets.
 
 Required for hosted key-pair auth:
 
-- `GODARK_API_KEY_ID`
-- `GODARK_PRIVATE_KEY`
-- `GODARK_PRIVATE_KEY`
+- `GODARK_API_KEY_ID` — `gdk_` + 32 hex
+- `GODARK_PRIVATE_KEY` — Ed25519 PKCS#8 PEM text or a path to the PEM file
+  (or set `GODARK_PRIVATE_KEY_PATH`). There is no API secret and no
+  passphrase.
 
 Optional:
 
@@ -93,7 +94,7 @@ replace github.com/gq-godark/gdx-go-sdk => ./vendor/godark/sdk
 (Or copy `sdk/` into your own project and reference it as
 `replace ... => ./sdk`.)
 
-Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with Ed25519 and sends `api_key`, timestamp, and signature. Protected REST uses the same HMAC on each request (`API-Key`, `API-Timestamp`, and `API-Signature`). There is no `POST /api/v1/auth/token`. Set `GODARK_ACCOUNT` for REST (localnet `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`).
+Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with Ed25519 and sends `api_key`, timestamp, and signature. Protected REST signs each request with the same Ed25519 key over `{timestamp}{METHOD}{path}{body}` (`API-Key`, `API-Timestamp`, and `API-Signature`). There is no `POST /api/v1/auth/token`. Set `GODARK_ACCOUNT` for REST (localnet `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`).
 
 `/ws/v1` subscribe channels are `orders`, `positions`, `volume`,
 `open_interest`, and `funding_rate`. An unknown channel (including `trades`)
@@ -101,6 +102,10 @@ returns an error on the subscribe waiter instead of waiting out the command
 timeout. There is no trades channel on `/ws/v1`.
 
 `Price`, `Quantity`, and the other price/size fields are Go `string` values.
+A price must be a multiple of the instrument `tick_size` and a quantity a
+multiple of `lot_size` (`GET /api/v1/instruments`); the examples read the tick
+from that endpoint. See `SDK_REFERENCE.md` for the client order id and place
+recovery contract and for `AccountSummaryUpdate`.
 A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. If the place outcome is unknown, query Get Order by that client id before retrying, then cancel the returned venue order id. Disconnect does not cancel resting orders.
 
 ```go
@@ -161,7 +166,7 @@ func main() {
         Symbol:    "BTC-USDC-PERP",
         Side:      godark.SideSell,
         OrderType: godark.OrderTypeLimit,
-        Price:     sellPx, // post-only limit at least 500 above the live mark
+        Price:     sellPx, // tick-aligned post-only limit at least 500 above the live mark
         Quantity:  "0.001",
         Options:   godark.PlaceOrderOptions{PostOnly: true},
     })
