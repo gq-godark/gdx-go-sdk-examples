@@ -1,9 +1,11 @@
 package rest
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
+	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -12,11 +14,9 @@ import (
 const (
 	// HeaderAPIKey carries the public key id (`gdk_` + 32 hex digits).
 	HeaderAPIKey = "API-Key"
-	// HeaderAPIPassphrase carries the key passphrase.
-	HeaderAPIPassphrase = "API-Passphrase"
 	// HeaderAPITimestamp is Unix time in milliseconds.
 	HeaderAPITimestamp = "API-Timestamp"
-	// HeaderAPISignature is the base64 HMAC-SHA256 of the request.
+	// HeaderAPISignature is the base64 Ed25519 signature of the request.
 	HeaderAPISignature = "API-Signature"
 )
 
@@ -24,51 +24,62 @@ const (
 // API-Timestamp and its own clock.
 const MaxClockSkew = 5 * time.Second
 
-// Signer attaches HMAC headers to one protected REST request.
-// The HMAC key is the raw 32-byte SHA-256 of the API secret UTF-8,
-// which is what the edge stores. The secret itself is not sent.
+// Signer attaches Ed25519 headers to one protected REST request.
 type Signer struct {
-	keyID      string
-	passphrase string
-	secretHash [32]byte
+	keyID string
+	key   ed25519.PrivateKey
 }
 
-// NewSigner hashes secret for request signing. keyID, secret, and passphrase
-// must already be non-empty.
-func NewSigner(keyID, secret, passphrase string) *Signer {
-	return &Signer{
-		keyID:      keyID,
-		passphrase: passphrase,
-		secretHash: sha256.Sum256([]byte(secret)),
+// ParsePKCS8PrivateKey decodes a PKCS#8 PEM Ed25519 private key.
+func ParsePKCS8PrivateKey(pemText string) (ed25519.PrivateKey, error) {
+	block, _ := pem.Decode([]byte(pemText))
+	if block == nil {
+		return nil, errors.New("invalid PKCS#8 PEM private key")
 	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	key, ok := parsed.(ed25519.PrivateKey)
+	if !ok {
+		return nil, errors.New("PKCS#8 key is not Ed25519")
+	}
+	return key, nil
 }
 
-// Sign returns the base64 HMAC-SHA256 of
+// NewSignerFromKey builds a signer from an already parsed key.
+func NewSignerFromKey(keyID string, key ed25519.PrivateKey) *Signer {
+	return &Signer{keyID: keyID, key: key}
+}
+
+// NewSigner parses pemText. keyID must already be non-empty.
+func NewSigner(keyID, pemText string) (*Signer, error) {
+	key, err := ParsePKCS8PrivateKey(pemText)
+	if err != nil {
+		return nil, err
+	}
+	return &Signer{keyID: keyID, key: key}, nil
+}
+
+// Sign returns the base64 Ed25519 signature of
 // decimal timestamp_ms + HTTP method + path (including query) + raw body.
-// An empty body contributes no bytes. The HMAC key is SHA-256(secret), not
-// the hex encoding of that digest.
-func Sign(secret string, timestampMs int64, method, path string, body []byte) string {
-	sum := sha256.Sum256([]byte(secret))
-	return signHash(sum[:], timestampMs, method, path, body)
+// An empty body contributes no bytes.
+func Sign(key ed25519.PrivateKey, timestampMs int64, method, path string, body []byte) string {
+	msg := make([]byte, 0, 32+len(method)+len(path)+len(body))
+	msg = append(msg, strconv.FormatInt(timestampMs, 10)...)
+	msg = append(msg, method...)
+	msg = append(msg, path...)
+	msg = append(msg, body...)
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(key, msg))
 }
 
-func signHash(key []byte, timestampMs int64, method, path string, body []byte) string {
-	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write([]byte(strconv.FormatInt(timestampMs, 10)))
-	_, _ = mac.Write([]byte(method))
-	_, _ = mac.Write([]byte(path))
-	_, _ = mac.Write(body)
-	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
-}
-
-// Apply sets API-Key, API-Passphrase, API-Timestamp, and API-Signature.
+// Apply sets API-Key, API-Timestamp, and API-Signature.
 // path is the path the client requests, including the query string.
 func (s *Signer) Apply(req *http.Request, path string, body []byte, timestampMs int64) {
 	if s == nil {
 		return
 	}
 	req.Header.Set(HeaderAPIKey, s.keyID)
-	req.Header.Set(HeaderAPIPassphrase, s.passphrase)
 	req.Header.Set(HeaderAPITimestamp, strconv.FormatInt(timestampMs, 10))
-	req.Header.Set(HeaderAPISignature, signHash(s.secretHash[:], timestampMs, req.Method, path, body))
+	req.Header.Set(HeaderAPISignature, Sign(s.key, timestampMs, req.Method, path, body))
 }

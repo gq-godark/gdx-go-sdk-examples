@@ -2,6 +2,7 @@ package godark
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -102,22 +103,18 @@ func (e Environment) normalize() Environment {
 type TransportConfig = transport.Config
 
 // ClientConfig holds the constructor arguments for NewClient. Either APIKey
-// (legacy single opaque key) OR APIKeyID + APISecret (key-pair) must be set.
+// (legacy single opaque key) OR APIKeyID + PrivateKey (Ed25519) must be set.
 type ClientConfig struct {
 	// APIKey is the legacy single-token auth value. Set this OR
-	// (APIKeyID + APISecret), not both. Legacy keys (e.g. local
+	// (APIKeyID + PrivateKey), not both. Legacy keys (e.g. local
 	// `test-key-*`) are sent as the WebSocket login token as-is.
 	APIKey string
 
-	// APIKeyID / APISecret / Passphrase are the modern key-pair credentials.
-	// All three must be set together (Passphrase may also come from
-	// GODARK_PASSPHRASE / GDX_PASSPHRASE). On Connect the client signs
-	// GET /ws/v1 with HMAC-SHA256 (SHA-256 of the secret as the key) and
-	// sends API key, passphrase, timestamp, and signature. The raw secret
-	// is never sent on the socket.
+	// APIKeyID and PrivateKey are the Ed25519 API key. PrivateKey is a
+	// PKCS#8 PEM string or a path to a PEM file. On Connect the client signs
+	// GET /ws/v1 and sends api_key, timestamp, and signature.
 	APIKeyID   string
-	APISecret  string
-	Passphrase string
+	PrivateKey string
 
 	// Environment selects a named deployment. Defaults to EnvironmentTestnet
 	// (zero value), which supplies the public testnet edge URL and HPKE
@@ -223,8 +220,7 @@ type placeOutcomeWaiter struct {
 type GodarkClient struct {
 	authToken       string
 	apiKeyID        string
-	apiSecret       string
-	passphrase      string
+	privateKey      ed25519.PrivateKey
 	httpClient      *http.Client
 	baseURL         string
 	fallbackAccount string
@@ -259,7 +255,7 @@ type GodarkClient struct {
 	systemHealthQueue       chan *SystemHealthUpdate
 	balanceQueue            chan *BalanceUpdate
 	marginAlertQueue        chan *MarginAlert
-	accountMarginQueue      chan *AccountMarginUpdate
+	accountSummaryQueue     chan *AccountSummaryUpdate
 	fundingRateQueue        chan *FundingRateUpdate
 	settlementQueue         chan *SettlementUpdate
 	leverageSettingsQueue   chan *LeverageSettings
@@ -273,7 +269,7 @@ type GodarkClient struct {
 	healthCallbacks             []func(*SystemHealthUpdate)
 	balanceCallbacks            []func(*BalanceUpdate)
 	marginCallbacks             []func(*MarginAlert)
-	accountMarginCallbacks      []func(*AccountMarginUpdate)
+	accountSummaryCallbacks     []func(*AccountSummaryUpdate)
 	fundingCallbacks            []func(*FundingRateUpdate)
 	settlementCBs               []func(*SettlementUpdate)
 	leverageSettingsCallbacks   []func(*LeverageSettings)
@@ -349,8 +345,7 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 	c := &GodarkClient{
 		authToken:               creds.legacyToken,
 		apiKeyID:                creds.apiKeyID,
-		apiSecret:               creds.apiSecret,
-		passphrase:              creds.passphrase,
+		privateKey:              creds.privateKey,
 		httpClient:              cfg.HTTPClient,
 		baseURL:                 baseURL,
 		fallbackAccount:         fallbackAccount,
@@ -371,7 +366,7 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 		systemHealthQueue:       make(chan *SystemHealthUpdate, bufSize),
 		balanceQueue:            make(chan *BalanceUpdate, bufSize),
 		marginAlertQueue:        make(chan *MarginAlert, bufSize),
-		accountMarginQueue:      make(chan *AccountMarginUpdate, bufSize),
+		accountSummaryQueue:     make(chan *AccountSummaryUpdate, bufSize),
 		fundingRateQueue:        make(chan *FundingRateUpdate, bufSize),
 		settlementQueue:         make(chan *SettlementUpdate, bufSize),
 		leverageSettingsQueue:   make(chan *LeverageSettings, bufSize),
@@ -490,10 +485,10 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 
 	var auth transport.Message
 	var err error
-	if c.apiKeyID != "" && c.apiSecret != "" && c.passphrase != "" {
+	if c.apiKeyID != "" && c.privateKey != nil {
 		ts := time.Now().UnixMilli()
-		sig := rest.Sign(c.apiSecret, ts, "GET", "/ws/v1", nil)
-		auth, err = c.transport.AuthenticateSigned(ctx, c.apiKeyID, c.passphrase, ts, sig)
+		sig := rest.Sign(c.privateKey, ts, "GET", "/ws/v1", nil)
+		auth, err = c.transport.AuthenticateSigned(ctx, c.apiKeyID, ts, sig)
 	} else {
 		loginToken, tokenErr := c.resolveLoginToken()
 		if tokenErr != nil {
@@ -1189,10 +1184,10 @@ func (c *GodarkClient) BalanceUpdates() <-chan *BalanceUpdate { return c.balance
 // MarginAlerts emits margin-tier transitions.
 func (c *GodarkClient) MarginAlerts() <-chan *MarginAlert { return c.marginAlertQueue }
 
-// AccountMargins emits encrypted account_margin_update pushes.
-// This is the same buffer OnAccountMargin delivers. Drain it, or the capped
+// AccountSummaries emits account summary pushes.
+// This is the same buffer OnAccountSummary delivers. Drain it, or the capped
 // channel drops the oldest unread update once it is full.
-func (c *GodarkClient) AccountMargins() <-chan *AccountMarginUpdate { return c.accountMarginQueue }
+func (c *GodarkClient) AccountSummaries() <-chan *AccountSummaryUpdate { return c.accountSummaryQueue }
 
 // FundingRateUpdates emits per-symbol funding-rate ticks.
 func (c *GodarkClient) FundingRateUpdates() <-chan *FundingRateUpdate {
@@ -1250,18 +1245,18 @@ func (c *GodarkClient) OnBalanceUpdate(cb func(*BalanceUpdate)) {
 }
 
 // OnMarginAlert registers a callback for margin-tier transitions.
-// The current edge does not emit margin_alert. Account margin arrives as
-// account_margin_update; use OnAccountMargin.
+// The current edge does not emit margin_alert. Account totals arrive as
+// account_summary_update; use OnAccountSummary.
 func (c *GodarkClient) OnMarginAlert(cb func(*MarginAlert)) {
 	c.cbMu.Lock()
 	c.marginCallbacks = append(c.marginCallbacks, cb)
 	c.cbMu.Unlock()
 }
 
-// OnAccountMargin registers a callback for encrypted account_margin_update pushes.
-func (c *GodarkClient) OnAccountMargin(cb func(*AccountMarginUpdate)) {
+// OnAccountSummary registers a callback for account summary pushes.
+func (c *GodarkClient) OnAccountSummary(cb func(*AccountSummaryUpdate)) {
 	c.cbMu.Lock()
-	c.accountMarginCallbacks = append(c.accountMarginCallbacks, cb)
+	c.accountSummaryCallbacks = append(c.accountSummaryCallbacks, cb)
 	c.cbMu.Unlock()
 }
 
@@ -1951,6 +1946,12 @@ func (c *GodarkClient) handlePublicMessage(msg transport.Message) {
 	for _, u := range ParseFundingRateSnapshotJSON(msg) {
 		c.dispatchFundingRateUpdate(u)
 	}
+	if bal, summary, ok := ParseCleartextAccountUpdate(msg); ok {
+		bal.Account = c.Account()
+		summary.OwnerAccount = bal.Account
+		c.dispatchBalance(bal)
+		c.dispatchAccountSummary(summary)
+	}
 }
 
 func (c *GodarkClient) dispatchFundingRateUpdate(u *FundingRateUpdate) {
@@ -2169,21 +2170,15 @@ func (c *GodarkClient) dispatchSequencerPush(parsed SequencerPush) {
 			safeCallSnap(cb, v)
 		}
 		c.emitPositionRowsAsUpdates(v)
-	case *AccountMarginUpdate:
-		nonBlockingSend(c.accountMarginQueue, v)
-		for _, cb := range c.accountMarginCallbacks {
-			safeCallAccountMargin(cb, v)
-		}
+	case *AccountSummaryUpdate:
+		c.dispatchAccountSummaryLocked(v)
 	case *SystemHealthUpdate:
 		nonBlockingSend(c.systemHealthQueue, v)
 		for _, cb := range c.healthCallbacks {
 			safeCallHealth(cb, v)
 		}
 	case *BalanceUpdate:
-		nonBlockingSend(c.balanceQueue, v)
-		for _, cb := range c.balanceCallbacks {
-			safeCallBalance(cb, v)
-		}
+		c.dispatchBalanceLocked(v)
 	case *MarginAlert:
 		nonBlockingSend(c.marginAlertQueue, v)
 		for _, cb := range c.marginCallbacks {
@@ -2274,50 +2269,61 @@ func (c *GodarkClient) resolveSymbol(symbol string) (int64, error) {
 	return id, nil
 }
 
-func resolvePassphrase(explicit string) (string, error) {
-	if v := strings.TrimSpace(explicit); v != "" {
-		return v, nil
-	}
-	for _, key := range []string{"GODARK_PASSPHRASE", "GDX_PASSPHRASE"} {
-		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-			return v, nil
+func resolvePrivateKey(explicit string) (string, error) {
+	raw := strings.TrimSpace(explicit)
+	if raw == "" {
+		for _, key := range []string{"GODARK_PRIVATE_KEY", "GDX_PRIVATE_KEY"} {
+			if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+				raw = v
+				break
+			}
 		}
 	}
-	return "", errors.New("passphrase is required when using APIKeyID and APISecret")
+	if raw == "" {
+		return "", errors.New("private key is required when using APIKeyID")
+	}
+	if strings.Contains(raw, "BEGIN") {
+		return raw, nil
+	}
+	b, err := os.ReadFile(raw)
+	if err != nil {
+		return "", fmt.Errorf("read private key: %w", err)
+	}
+	pemText := strings.TrimSpace(string(b))
+	if pemText == "" {
+		return "", errors.New("private key file is empty")
+	}
+	return pemText, nil
 }
 
 type authCredentials struct {
 	legacyToken string
 	apiKeyID    string
-	apiSecret   string
-	passphrase  string
+	privateKey  ed25519.PrivateKey
 }
 
 func resolveAuthCredentials(cfg ClientConfig) (authCredentials, error) {
-	if cfg.APIKeyID != "" || cfg.APISecret != "" {
-		if cfg.APIKeyID == "" || cfg.APISecret == "" {
-			return authCredentials{}, errors.New("APIKeyID and APISecret must be provided together")
+	if cfg.APIKeyID != "" || strings.TrimSpace(cfg.PrivateKey) != "" {
+		if cfg.APIKeyID == "" {
+			return authCredentials{}, errors.New("APIKeyID and PrivateKey must be provided together")
 		}
 		if cfg.APIKey != "" {
-			return authCredentials{}, errors.New("use either APIKey or (APIKeyID + APISecret), not both")
+			return authCredentials{}, errors.New("use either APIKey or (APIKeyID + PrivateKey), not both")
 		}
-		passphrase, err := resolvePassphrase(cfg.Passphrase)
+		pemText, err := resolvePrivateKey(cfg.PrivateKey)
 		if err != nil {
 			return authCredentials{}, err
 		}
-		return authCredentials{
-			apiKeyID:   cfg.APIKeyID,
-			apiSecret:  cfg.APISecret,
-			passphrase: passphrase,
-		}, nil
+		key, err := rest.ParsePKCS8PrivateKey(pemText)
+		if err != nil {
+			return authCredentials{}, err
+		}
+		return authCredentials{apiKeyID: cfg.APIKeyID, privateKey: key}, nil
 	}
 	if cfg.APIKey != "" {
-		if strings.TrimSpace(cfg.Passphrase) != "" {
-			return authCredentials{}, errors.New("Passphrase must not be set when using legacy APIKey")
-		}
 		return authCredentials{legacyToken: cfg.APIKey}, nil
 	}
-	return authCredentials{}, errors.New("provide APIKey or both APIKeyID + APISecret")
+	return authCredentials{}, errors.New("provide APIKey or both APIKeyID + PrivateKey")
 }
 
 // resolveAuthToken is retained for tests that assert legacy token joining is gone.
@@ -2335,7 +2341,7 @@ func resolveAuthToken(cfg ClientConfig) (string, error) {
 
 func (c *GodarkClient) resolveLoginToken() (string, error) {
 	if c.apiKeyID != "" {
-		return "", errors.New("API key WebSocket login signs GET /ws/v1; secret and passphrase are required")
+		return "", errors.New("API key WebSocket login signs GET /ws/v1; a private key is required")
 	}
 	if c.authToken == "" {
 		return "", errors.New("missing login token")
@@ -2664,7 +2670,33 @@ func (c *GodarkClient) emitPositionRowsAsUpdates(snapshot *PositionsSnapshot) {
 	}
 }
 
-func safeCallAccountMargin(cb func(*AccountMarginUpdate), v *AccountMarginUpdate) {
+func (c *GodarkClient) dispatchBalance(v *BalanceUpdate) {
+	c.cbMu.RLock()
+	defer c.cbMu.RUnlock()
+	c.dispatchBalanceLocked(v)
+}
+
+func (c *GodarkClient) dispatchBalanceLocked(v *BalanceUpdate) {
+	nonBlockingSend(c.balanceQueue, v)
+	for _, cb := range c.balanceCallbacks {
+		safeCallBalance(cb, v)
+	}
+}
+
+func (c *GodarkClient) dispatchAccountSummary(v *AccountSummaryUpdate) {
+	c.cbMu.RLock()
+	defer c.cbMu.RUnlock()
+	c.dispatchAccountSummaryLocked(v)
+}
+
+func (c *GodarkClient) dispatchAccountSummaryLocked(v *AccountSummaryUpdate) {
+	nonBlockingSend(c.accountSummaryQueue, v)
+	for _, cb := range c.accountSummaryCallbacks {
+		safeCallAccountSummary(cb, v)
+	}
+}
+
+func safeCallAccountSummary(cb func(*AccountSummaryUpdate), v *AccountSummaryUpdate) {
 	defer func() { _ = recover() }()
 	cb(v)
 }

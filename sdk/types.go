@@ -215,27 +215,30 @@ type PositionUpdate struct {
 	Timestamp     uint64
 }
 
-// AccountMarginSummary is the authoritative account-level margin summary
-// (decimal string amounts).
-type AccountMarginSummary struct {
-	TotalCollateral     string
-	PositionMargin      string
-	ReservedOrderMargin string
-	FreeCollateral      string
-	AccountEquity       string
-	UnrealizedPnl       string
-	CrossAvailable      string
-	RealizedPnl         string
+// AccountSummary is the sequencer account totals (decimal strings).
+// A nil summary on a push means the edge did not send one.
+type AccountSummary struct {
+	CashBalance        string
+	UnrealizedPnl      string
+	Equity             string
+	PositionMargin     string
+	OrderMargin        string
+	InitialMargin      string
+	MaintenanceMargin  string
+	Available          string
+	Withdrawable       string
+	PendingWithdrawals string
+	RealizedPnl        string
 }
 
-// AccountMarginUpdate is an encrypted NodeResponse::AccountMarginUpdate (REST
-// snapshot or WS push).
-type AccountMarginUpdate struct {
+// AccountSummaryUpdate is an encrypted account summary (REST snapshot or WS push).
+type AccountSummaryUpdate struct {
 	OwnerAccount    string
 	UserUUID        string
 	ServerTimestamp uint64
-	Account         *AccountMarginSummary
+	Summary         *AccountSummary
 	CorrelationID   uint64
+	AsOfTx          uint64
 }
 
 // OrderRow is the private order returned by Get Order. Working, parked,

@@ -40,7 +40,7 @@ func (*MarginAlert) isSequencerPush()          {}
 func (*FundingRateUpdate) isSequencerPush()    {}
 func (*SettlementUpdate) isSequencerPush()     {}
 func (*LeverageSettings) isSequencerPush()     {}
-func (*AccountMarginUpdate) isSequencerPush()  {}
+func (*AccountSummaryUpdate) isSequencerPush() {}
 func (*UnknownSequencerPush) isSequencerPush() {}
 
 // ---------------------------------------------------------------------------
@@ -948,8 +948,8 @@ func unwrapLegacyNodeResponse(data []byte) (variant string, inner []byte, ok boo
 
 func normalizeExpectedSnapshotVariant(messageType string) string {
 	switch strings.ReplaceAll(messageType, "-", "_") {
-	case "account_margin", "account_update":
-		return "account_margin_update"
+	case "account_margin", "account_margin_update", "account_update":
+		return "account_summary_update"
 	default:
 		return strings.ReplaceAll(messageType, "-", "_")
 	}
@@ -1161,30 +1161,90 @@ func unmarshalOpenOrdersSnapshot(payload []byte) (*OpenOrdersSnapshot, error) {
 	}, nil
 }
 
-// ParseAccountMarginUpdate maps a sequencer AccountMarginUpdate proto to the
-// public snapshot type.
-func ParseAccountMarginUpdate(msg *sequencerpb.AccountMarginUpdate) *AccountMarginUpdate {
+// ParseAccountSummaryUpdate maps a sequencer AccountSummaryUpdate proto to the
+// public snapshot type. A missing summary stays nil.
+func ParseAccountSummaryUpdate(msg *sequencerpb.AccountSummaryUpdate) *AccountSummaryUpdate {
 	if msg == nil {
-		return &AccountMarginUpdate{}
+		return &AccountSummaryUpdate{}
 	}
-	out := &AccountMarginUpdate{
+	out := &AccountSummaryUpdate{
 		OwnerAccount:    accountBytesToString(msg.Account),
 		ServerTimestamp: msg.ServerTimestamp,
 		CorrelationID:   correlationIDToUint64(msg.CorrelationId),
+		AsOfTx:          msg.AsOfTx,
 	}
 	if a := msg.Summary; a != nil {
-		out.Account = &AccountMarginSummary{
-			TotalCollateral:     a.TotalCollateral,
-			PositionMargin:      a.PositionMargin,
-			ReservedOrderMargin: a.ReservedOrderMargin,
-			FreeCollateral:      a.FreeCollateral,
-			AccountEquity:       a.AccountEquity,
-			UnrealizedPnl:       a.UnrealizedPnl,
-			CrossAvailable:      a.CrossAvailable,
-			RealizedPnl:         a.RealizedPnl,
-		}
+		out.Summary = accountSummaryFromProto(a)
 	}
 	return out
+}
+
+func accountSummaryFromProto(a *sequencerpb.AccountSummary) *AccountSummary {
+	return &AccountSummary{
+		CashBalance:        a.CashBalance,
+		UnrealizedPnl:      a.UnrealizedPnl,
+		Equity:             a.Equity,
+		PositionMargin:     a.PositionMargin,
+		OrderMargin:        a.OrderMargin,
+		InitialMargin:      a.InitialMargin,
+		MaintenanceMargin:  a.MaintenanceMargin,
+		Available:          a.Available,
+		Withdrawable:       a.Withdrawable,
+		PendingWithdrawals: a.PendingWithdrawals,
+		RealizedPnl:        a.RealizedPnl,
+	}
+}
+
+func jsonStringField(m map[string]any, key string) string {
+	switch v := m[key].(type) {
+	case string:
+		return v
+	case nil:
+		return ""
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+// ParseCleartextAccountUpdate maps a plaintext WebSocket account_update.
+// summary is an AccountSummary object or JSON null. Null means unknown:
+// Summary is nil and balance is empty. The frame has no risk object.
+func ParseCleartextAccountUpdate(msg map[string]any) (*BalanceUpdate, *AccountSummaryUpdate, bool) {
+	typ, _ := msg["type"].(string)
+	if typ != "account_update" {
+		return nil, nil, false
+	}
+	ts := coerceUint64(msg["timestamp"])
+	var summary *AccountSummary
+	if raw, ok := msg["summary"]; ok && raw != nil {
+		if m, ok := raw.(map[string]any); ok {
+			summary = &AccountSummary{
+				CashBalance:        jsonStringField(m, "cash_balance"),
+				UnrealizedPnl:      jsonStringField(m, "unrealized_pnl"),
+				Equity:             jsonStringField(m, "equity"),
+				PositionMargin:     jsonStringField(m, "position_margin"),
+				OrderMargin:        jsonStringField(m, "order_margin"),
+				InitialMargin:      jsonStringField(m, "initial_margin"),
+				MaintenanceMargin:  jsonStringField(m, "maintenance_margin"),
+				Available:          jsonStringField(m, "available"),
+				Withdrawable:       jsonStringField(m, "withdrawable"),
+				PendingWithdrawals: jsonStringField(m, "pending_withdrawals"),
+				RealizedPnl:        jsonStringField(m, "realized_pnl"),
+			}
+		}
+	}
+	balance := ""
+	if summary != nil {
+		balance = summary.CashBalance
+	}
+	return &BalanceUpdate{
+			Timestamp: ts,
+			Balance:   balance,
+		}, &AccountSummaryUpdate{
+			ServerTimestamp: ts,
+			Summary:         summary,
+			AsOfTx:          coerceUint64(msg["as_of_tx"]),
+		}, true
 }
 
 // ParsePositionsSnapshotFromNodeResponse decodes positions snapshot REST plaintext.
@@ -1202,15 +1262,15 @@ func ParsePositionsSnapshotFromNodeResponse(data []byte) (*PositionsSnapshot, er
 
 // NodeResponseVariant is the parsed union of synchronous NodeResponse replies.
 type NodeResponseVariant struct {
-	Kind          string
-	Ack           *NodeAck
-	OpenOrders    *OpenOrdersSnapshot
-	Positions     *PositionsSnapshot
-	AccountMargin *AccountMarginUpdate
-	MassQuote     *MassQuoteAck
-	BatchCancel   *BatchCancelAck
-	BatchModify   *BatchModifyAck
-	CountAck      *CountAck
+	Kind           string
+	Ack            *NodeAck
+	OpenOrders     *OpenOrdersSnapshot
+	Positions      *PositionsSnapshot
+	AccountSummary *AccountSummaryUpdate
+	MassQuote      *MassQuoteAck
+	BatchCancel    *BatchCancelAck
+	BatchModify    *BatchModifyAck
+	CountAck       *CountAck
 }
 
 // ParseNodeResponseVariant decodes REST snapshot/ack plaintext into a public variant.
@@ -1252,14 +1312,14 @@ func decodeNodeResponseVariant(data []byte, variant string, payload []byte) (*No
 			Kind:      "positions_snapshot",
 			Positions: ParsePositionsSnapshot(&s),
 		}, nil
-	case "account_margin_update", "account_update":
-		var s sequencerpb.AccountMarginUpdate
+	case "account_summary_update", "account_margin_update", "account_update":
+		var s sequencerpb.AccountSummaryUpdate
 		if err := proto.Unmarshal(payload, &s); err != nil {
 			return nil, err
 		}
 		return &NodeResponseVariant{
-			Kind:          "account_margin_update",
-			AccountMargin: ParseAccountMarginUpdate(&s),
+			Kind:           "account_summary_update",
+			AccountSummary: ParseAccountSummaryUpdate(&s),
 		}, nil
 	case "mass_quote_ack":
 		ack, ok, err := ParseMassQuoteAck(data)
@@ -1713,12 +1773,12 @@ func ParseSequencerToEdgeMessage(data []byte, messageType string) (SequencerPush
 			return nil, err
 		}
 		return ParseLeverageSettings(&ls), nil
-	case "account_margin_update", "account_update":
-		var margin sequencerpb.AccountMarginUpdate
+	case "account_summary_update", "account_margin_update", "account_update":
+		var margin sequencerpb.AccountSummaryUpdate
 		if err := proto.Unmarshal(data, &margin); err != nil {
 			return nil, err
 		}
-		return ParseAccountMarginUpdate(&margin), nil
+		return ParseAccountSummaryUpdate(&margin), nil
 	default:
 		return &UnknownSequencerPush{OneofField: messageType}, nil
 	}

@@ -2,6 +2,7 @@ package godark
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -37,12 +38,11 @@ const (
 )
 
 // RestClientConfig is the constructor input for NewRestClient. Either APIKey
-// (legacy single opaque key) OR APIKeyID + APISecret (key-pair) must be set.
+// (legacy single opaque key, cannot sign) OR APIKeyID + PrivateKey must be set.
 type RestClientConfig struct {
 	APIKey     string
 	APIKeyID   string
-	APISecret  string
-	Passphrase string
+	PrivateKey string
 
 	// BaseURL is the REST origin (e.g. "https://api.godark-dex.com"). If
 	// empty, the SDK tries `GODARK_REST_URL` / `GDX_REST_URL`, then derives
@@ -93,8 +93,7 @@ const restRecoveryTimeout = 45 * time.Second
 type GodarkRestClient struct {
 	legacyToken    string
 	apiKeyID       string
-	apiSecret      string
-	passphrase     string
+	privateKey     ed25519.PrivateKey
 	baseURL        string
 	symbolMap      map[string]int64
 	defaultSymbol  string
@@ -114,13 +113,12 @@ type GodarkRestClient struct {
 
 // NewRestClient validates the config and returns an unconnected client.
 // Call Connect before protected RPCs. Connect does not mint a token; each
-// protected request is HMAC-signed.
+// protected request is Ed25519-signed.
 func NewRestClient(cfg RestClientConfig) (*GodarkRestClient, error) {
 	creds, err := resolveRestCredentials(RestClientConfig{
 		APIKey:     cfg.APIKey,
 		APIKeyID:   cfg.APIKeyID,
-		APISecret:  cfg.APISecret,
-		Passphrase: cfg.Passphrase,
+		PrivateKey: cfg.PrivateKey,
 	})
 	if err != nil {
 		return nil, err
@@ -139,8 +137,7 @@ func NewRestClient(cfg RestClientConfig) (*GodarkRestClient, error) {
 	c := &GodarkRestClient{
 		legacyToken:    creds.legacyToken,
 		apiKeyID:       creds.apiKeyID,
-		apiSecret:      creds.apiSecret,
-		passphrase:     creds.passphrase,
+		privateKey:     creds.privateKey,
 		baseURL:        base,
 		symbolMap:      symMap,
 		defaultSymbol:  strings.TrimSpace(cfg.DefaultSymbol),
@@ -156,35 +153,31 @@ func NewRestClient(cfg RestClientConfig) (*GodarkRestClient, error) {
 type restCredentials struct {
 	legacyToken string
 	apiKeyID    string
-	apiSecret   string
-	passphrase  string
+	privateKey  ed25519.PrivateKey
 }
 
 func resolveRestCredentials(cfg RestClientConfig) (restCredentials, error) {
-	if cfg.APIKeyID != "" || cfg.APISecret != "" {
-		if cfg.APIKeyID == "" || cfg.APISecret == "" {
-			return restCredentials{}, errors.New("APIKeyID and APISecret must be provided together")
+	if cfg.APIKeyID != "" || strings.TrimSpace(cfg.PrivateKey) != "" {
+		if cfg.APIKeyID == "" {
+			return restCredentials{}, errors.New("APIKeyID and PrivateKey must be provided together")
 		}
 		if cfg.APIKey != "" {
-			return restCredentials{}, errors.New("use either APIKey or (APIKeyID + APISecret), not both")
+			return restCredentials{}, errors.New("use either APIKey or (APIKeyID + PrivateKey), not both")
 		}
-		passphrase, err := resolvePassphrase(cfg.Passphrase)
+		pemText, err := resolvePrivateKey(cfg.PrivateKey)
 		if err != nil {
 			return restCredentials{}, err
 		}
-		return restCredentials{
-			apiKeyID:   cfg.APIKeyID,
-			apiSecret:  cfg.APISecret,
-			passphrase: passphrase,
-		}, nil
+		key, err := rest.ParsePKCS8PrivateKey(pemText)
+		if err != nil {
+			return restCredentials{}, err
+		}
+		return restCredentials{apiKeyID: cfg.APIKeyID, privateKey: key}, nil
 	}
 	if cfg.APIKey != "" {
-		if strings.TrimSpace(cfg.Passphrase) != "" {
-			return restCredentials{}, errors.New("Passphrase must not be set when using legacy APIKey")
-		}
 		return restCredentials{legacyToken: cfg.APIKey}, nil
 	}
-	return restCredentials{}, errors.New("provide APIKey or both APIKeyID + APISecret")
+	return restCredentials{}, errors.New("provide APIKey or both APIKeyID + PrivateKey")
 }
 
 // IsSessionEstablished is always false: REST uses one-shot HPKE per request.
@@ -210,12 +203,12 @@ func (c *GodarkRestClient) Account() string {
 	return c.account
 }
 
-// Connect prepares HMAC signing. The edge resolves the account from the API
+// Connect prepares Ed25519 signing. The edge resolves the account from the API
 // key and does not return a JWT, so Account (or GODARK_ACCOUNT / GDX_ACCOUNT)
 // must already be set. Public GETs do not require Connect.
 func (c *GodarkRestClient) Connect(ctx context.Context) error {
-	if c.apiKeyID == "" || c.apiSecret == "" || c.passphrase == "" {
-		return newAuthenticationError("REST requests are HMAC-signed; set APIKeyID, APISecret, and Passphrase (legacy APIKey cannot sign)")
+	if c.apiKeyID == "" || c.privateKey == nil {
+		return newAuthenticationError("REST requests are Ed25519-signed; set APIKeyID and PrivateKey (legacy APIKey cannot sign)")
 	}
 	account := strings.TrimSpace(c.fallback)
 	if _, err := identity.AccountToBytes(account); err != nil {
@@ -227,7 +220,7 @@ func (c *GodarkRestClient) Connect(ctx context.Context) error {
 
 	c.mu.Lock()
 	c.connected = true
-	c.signer = rest.NewSigner(c.apiKeyID, c.apiSecret, c.passphrase)
+	c.signer = rest.NewSignerFromKey(c.apiKeyID, c.privateKey)
 	c.account = account
 	c.mu.Unlock()
 
@@ -662,15 +655,15 @@ func (c *GodarkRestClient) GetPositions(ctx context.Context) (*PositionsSnapshot
 }
 
 // GetAccount returns live account margin via encrypted POST /api/v1/account.
-func (c *GodarkRestClient) GetAccount(ctx context.Context) (*AccountMarginUpdate, error) {
+func (c *GodarkRestClient) GetAccount(ctx context.Context) (*AccountSummaryUpdate, error) {
 	variant, err := c.snapshotRPC(ctx, "get_account", BuildGetAccountRequest, "/api/v1/account")
 	if err != nil {
 		return nil, err
 	}
-	if (variant.Kind != "account_margin_update" && variant.Kind != "account_update") || variant.AccountMargin == nil {
-		return nil, newOrderError(fmt.Sprintf("expected account_margin_update, got %s", variant.Kind), "")
+	if variant.Kind != "account_summary_update" || variant.AccountSummary == nil {
+		return nil, newOrderError(fmt.Sprintf("expected account_summary_update, got %s", variant.Kind), "")
 	}
-	return variant.AccountMargin, nil
+	return variant.AccountSummary, nil
 }
 
 // MassQuote performs bulk cancel-replace via encrypted POST /api/v1/orders/massQuote.

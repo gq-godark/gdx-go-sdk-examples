@@ -533,12 +533,11 @@ func (t *Transport) Authenticate(ctx context.Context, apiKey string) (Message, e
 	return t.authenticatePayload(ctx, t.loginPayload(map[string]any{"token": apiKey}))
 }
 
-func (t *Transport) AuthenticateSigned(ctx context.Context, apiKey, passphrase string, timestampMs int64, signature string) (Message, error) {
+func (t *Transport) AuthenticateSigned(ctx context.Context, apiKey string, timestampMs int64, signature string) (Message, error) {
 	return t.authenticatePayload(ctx, t.loginPayload(map[string]any{
-		"api_key":    apiKey,
-		"passphrase": passphrase,
-		"timestamp":  timestampMs,
-		"signature":  signature,
+		"api_key":   apiKey,
+		"timestamp": timestampMs,
+		"signature": signature,
 	}))
 }
 
@@ -997,7 +996,7 @@ func (t *Transport) dispatch(msg Message) {
 	}
 
 	switch msgType {
-	case "funding_rate_snapshot", "volume_snapshot", "open_interest_snapshot":
+	case "funding_rate_snapshot", "volume_snapshot", "open_interest_snapshot", "account_update":
 		if t.handler.OnPublicMessage != nil {
 			t.handler.OnPublicMessage(msg)
 		}

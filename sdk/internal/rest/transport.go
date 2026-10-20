@@ -2,7 +2,7 @@
 //
 // Docs envelopes `{ code, data, message?, request_id? }` are unwrapped;
 // non-zero `code` becomes a typed [EnvelopeError]. Protected calls are
-// HMAC-signed ([Signer]). Public GETs (`/api/v1/time`, `/api/v1/instruments`,
+// Ed25519-signed ([Signer]). Public GETs (`/api/v1/time`, `/api/v1/instruments`,
 // `/api/v1/rate-limits`, and the public market-data reads) are unsigned.
 package rest
 
