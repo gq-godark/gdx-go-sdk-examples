@@ -40,8 +40,7 @@ func main() {
 
 	cfg := godark.RestClientConfig{
 		APIKeyID:   apiKeyID,
-		APISecret:  apiSecret,
-		Passphrase: passphrase,
+		PrivateKey: apiSecret,
 		Account:    account,
 		BaseURL: envloader.HTTPOrigin(envloader.First(
 			"GODARK_REST_URL", "GDX_REST_URL", "GODARK_EDGE_URL", "GDX_EDGE_URL",
@@ -114,7 +113,7 @@ func main() {
 	}); err != nil {
 		fail("GetOpenOrders: %v", err)
 	}
-	var margin *godark.AccountMarginUpdate
+	var margin *godark.AccountSummaryUpdate
 	if err := retryRead(func() error {
 		var err error
 		margin, err = client.GetAccount(ctx)
@@ -125,10 +124,10 @@ func main() {
 	fmt.Printf("positions: %d rows\n", len(positions.Rows))
 	fmt.Printf("open_orders: %d rows\n", len(orders.Rows))
 	collateral := "?"
-	if margin.Account != nil {
-		collateral = margin.Account.TotalCollateral
+	if margin.Summary != nil {
+		collateral = margin.Summary.CashBalance
 	}
-	fmt.Printf("account total_collateral=%s\n", collateral)
+	fmt.Printf("account cash_balance=%s\n", collateral)
 	if err := client.Disconnect(ctx); err != nil {
 		log.Fatalf("Disconnect: %v", err)
 	}

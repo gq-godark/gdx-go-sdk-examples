@@ -97,8 +97,7 @@ func main() {
 			log.Fatal("Missing credentials. Set GODARK_API_KEY_ID, GODARK_API_SECRET and GODARK_PASSPHRASE or legacy GODARK_API_KEY.")
 		}
 		cfg.APIKeyID = apiKeyID
-		cfg.APISecret = apiSecret
-		cfg.Passphrase = passphrase
+		cfg.PrivateKey = apiSecret
 	}
 
 	client, err := godark.NewClient(cfg)
@@ -180,8 +179,7 @@ func main() {
 		Account:    cfg.Account,
 		APIKey:     cfg.APIKey,
 		APIKeyID:   cfg.APIKeyID,
-		APISecret:  cfg.APISecret,
-		Passphrase: cfg.Passphrase,
+		PrivateKey: cfg.PrivateKey,
 	}
 	var oi []map[string]any
 	if rest, restErr := godark.NewRestClient(restCfg); restErr != nil {

@@ -68,11 +68,9 @@ func main() {
 			log.Fatal("Set GODARK_API_KEY_ID/GODARK_API_SECRET/GODARK_PASSPHRASE or legacy GODARK_API_KEY")
 		}
 		cfg.APIKeyID = apiKeyID
-		cfg.APISecret = apiSecret
-		cfg.Passphrase = passphrase
+		cfg.PrivateKey = apiSecret
 		restCfg.APIKeyID = apiKeyID
-		restCfg.APISecret = apiSecret
-		restCfg.Passphrase = passphrase
+		restCfg.PrivateKey = apiSecret
 	}
 
 	ctx := context.Background()

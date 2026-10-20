@@ -51,8 +51,7 @@ func main() {
 	cfg := godark.RestClientConfig{
 		BaseURL:    base,
 		APIKeyID:   keyID,
-		APISecret:  secret,
-		Passphrase: passphrase,
+		PrivateKey: secret,
 		Account:    account,
 	}
 
@@ -101,7 +100,7 @@ func run(ctx context.Context, client *godark.GodarkRestClient) int {
 	}
 	fmt.Println("positions", len(pos.Rows))
 
-	var acct *godark.AccountMarginUpdate
+	var acct *godark.AccountSummaryUpdate
 	if err := retryRead(func() error {
 		var err error
 		acct, err = client.GetAccount(ctx)
@@ -110,8 +109,8 @@ func run(ctx context.Context, client *godark.GodarkRestClient) int {
 		fmt.Fprintf(os.Stderr, "GetAccount: %v\n", err)
 		return 1
 	}
-	if acct.Account != nil {
-		fmt.Println("account total_collateral=", acct.Account.TotalCollateral)
+	if acct.Summary != nil {
+		fmt.Println("account cash_balance=", acct.Summary.CashBalance)
 	}
 
 	oi, oiErr := client.GetOpenInterest(ctx)
