@@ -41,9 +41,8 @@ Configuration in `README.md` / `.env.example`). A read-only
 ```go
 client, err := godark.NewClient(godark.ClientConfig{
     APIKeyID:   os.Getenv("GODARK_API_KEY_ID"),
-    APISecret:  os.Getenv("GODARK_API_SECRET"),
-    Passphrase: os.Getenv("GODARK_PASSPHRASE"),
-    // HpkeStaticPublicKeyHex: os.Getenv("GDX_HPKE_STATIC_PUBLIC_KEY"),
+    PrivateKey:  os.Getenv("GODARK_PRIVATE_KEY"),
+        // HpkeStaticPublicKeyHex: os.Getenv("GDX_HPKE_STATIC_PUBLIC_KEY"),
     // BaseURL defaults to wss://api.godark-dex.com; override via
     // GODARK_EDGE_URL/GDX_EDGE_URL env vars or this field.
     BaseURL: os.Getenv("GODARK_EDGE_URL"),
@@ -69,9 +68,8 @@ private request with a separate HPKE setup:
 ```go
 restClient, err := godark.NewRestClient(godark.RestClientConfig{
     APIKeyID:   os.Getenv("GODARK_API_KEY_ID"),
-    APISecret:  os.Getenv("GODARK_API_SECRET"),
-    Passphrase: os.Getenv("GODARK_PASSPHRASE"),
-    Account:    os.Getenv("GODARK_ACCOUNT"),
+    PrivateKey:  os.Getenv("GODARK_PRIVATE_KEY"),
+        Account:    os.Getenv("GODARK_ACCOUNT"),
     BaseURL:    os.Getenv("GODARK_REST_URL"),
 })
 if err != nil { ... }
@@ -81,7 +79,7 @@ defer restClient.Disconnect(ctx)
 fmt.Printf("connected account=%s\n", restClient.Account())
 ```
 
-Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with HMAC-SHA256 and sends `api_key`, passphrase, timestamp, and signature. REST does not mint an access token. Each protected REST request is signed the same way over `{timestamp}{METHOD}{path}{body}`, with headers `API-Key`, `API-Passphrase`, `API-Timestamp`, and `API-Signature`. The HMAC key is the raw SHA-256 of the API secret. Public `GET /api/v1/time`, `/api/v1/instruments`, and `/api/v1/rate-limits` stay unsigned. The edge allows 5 seconds of clock skew.
+Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with Ed25519 and sends `api_key`, timestamp, and signature. REST does not mint an access token. Each protected REST request is signed the same way over `{timestamp}{METHOD}{path}{body}`, with headers `API-Key`, `API-Timestamp`, and `API-Signature`. Public `GET /api/v1/time`, `/api/v1/instruments`, and `/api/v1/rate-limits` stay unsigned. The edge allows 5 seconds of clock skew.
 
 The REST client supports place / modify / cancel, mass-quote, batch cancel /
 modify, leverage updates, encrypted open-order / position / account snapshots,
@@ -238,7 +236,7 @@ against a non-prod edge with a custom symbol set, pass `SymbolMap` on
 
 ```go
 client, _ := godark.NewClient(godark.ClientConfig{
-    APIKeyID: ..., APISecret: ..., Passphrase: ...,
+    APIKeyID: ..., PrivateKey: ..., Passphrase: ...,
     SymbolMap: map[string]int64{
         "BTC-USDC-PERP": 1,
         "ETH-USDC-PERP": 2,

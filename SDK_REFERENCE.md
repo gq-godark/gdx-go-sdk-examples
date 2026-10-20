@@ -39,7 +39,7 @@ above is enumerated in `bundle/SDK_REFERENCE.md`.
     via `GODARK_EDGE_URL` / `GDX_EDGE_URL`).
   - **REST root**: `https://api.godark-dex.com/api/v1` (auto-derived from
     the WS host). Key-pair WebSocket login signs the API key
-    (`api_key`, passphrase, timestamp, HMAC signature).
+    (`api_key`, timestamp, HMAC signature).
   - **Public `/ws/v1` channels**: `orders`, `positions`, `volume`,
     `open_interest`, `funding_rate`. No `trades` channel. An unknown channel
     fails the subscribe waiter immediately.
@@ -114,4 +114,4 @@ The PR is annotated with a checklist: review the descriptor diff under
 
 ## RestClient example
 
-`rest_client_example` signs protected REST with HMAC (`API-Key`, `API-Passphrase`, `API-Timestamp`, `API-Signature`). It does not call `POST /api/v1/auth/token`. The account is `RestClientConfig.Account` / `GODARK_ACCOUNT` (localnet `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`); the edge does not return a JWT. The example reads encrypted positions, open orders, and account margin, plus unsigned public funding/OI/volume GETs. It does not place orders. `full_trader_rest` places, modifies, and cancels one post-only limit (priced from the live mark, at least 500 away) over one-shot HPKE REST and reads positions with `GetPositions`. Neither REST path registers a client-order id.
+`rest_client_example` signs protected REST with HMAC (`API-Key`, `API-Signature`, `API-Timestamp`, `API-Signature`). It does not call `POST /api/v1/auth/token`. The account is `RestClientConfig.Account` / `GODARK_ACCOUNT` (localnet `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`); the edge does not return a JWT. The example reads encrypted positions, open orders, and account margin, plus unsigned public funding/OI/volume GETs. It does not place orders. `full_trader_rest` places, modifies, and cancels one post-only limit (priced from the live mark, at least 500 away) over one-shot HPKE REST and reads positions with `GetPositions`. Neither REST path registers a client-order id.

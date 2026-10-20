@@ -39,8 +39,8 @@ environment. This README names the variables and does not include secrets.
 Required for hosted key-pair auth:
 
 - `GODARK_API_KEY_ID`
-- `GODARK_API_SECRET`
-- `GODARK_PASSPHRASE`
+- `GODARK_PRIVATE_KEY`
+- `GODARK_PRIVATE_KEY`
 
 Optional:
 
@@ -93,7 +93,7 @@ replace github.com/gq-godark/gdx-go-sdk => ./vendor/godark/sdk
 (Or copy `sdk/` into your own project and reference it as
 `replace ... => ./sdk`.)
 
-Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with HMAC-SHA256 and sends `api_key`, passphrase, timestamp, and signature. Protected REST uses the same HMAC on each request (`API-Key`, `API-Passphrase`, `API-Timestamp`, `API-Signature`). There is no `POST /api/v1/auth/token`. Set `GODARK_ACCOUNT` for REST (localnet `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`).
+Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with Ed25519 and sends `api_key`, timestamp, and signature. Protected REST uses the same HMAC on each request (`API-Key`, `API-Signature`, `API-Timestamp`, `API-Signature`). There is no `POST /api/v1/auth/token`. Set `GODARK_ACCOUNT` for REST (localnet `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`).
 
 `/ws/v1` subscribe channels are `orders`, `positions`, `volume`,
 `open_interest`, and `funding_rate`. An unknown channel (including `trades`)
@@ -121,9 +121,8 @@ func main() {
 
     rest, err := godark.NewRestClient(godark.RestClientConfig{
         APIKeyID:   os.Getenv("GODARK_API_KEY_ID"),
-        APISecret:  os.Getenv("GODARK_API_SECRET"),
-        Passphrase: os.Getenv("GODARK_PASSPHRASE"),
-        Account:    os.Getenv("GODARK_ACCOUNT"),
+        PrivateKey:  os.Getenv("GODARK_PRIVATE_KEY"),
+                Account:    os.Getenv("GODARK_ACCOUNT"),
         BaseURL:    os.Getenv("GODARK_REST_URL"),
     })
     if err != nil {
@@ -142,9 +141,8 @@ func main() {
 
     client, err := godark.NewClient(godark.ClientConfig{
         APIKeyID:   os.Getenv("GODARK_API_KEY_ID"),
-        APISecret:  os.Getenv("GODARK_API_SECRET"),
-        Passphrase: os.Getenv("GODARK_PASSPHRASE"),
-        BaseURL:    os.Getenv("GODARK_EDGE_URL"),
+        PrivateKey:  os.Getenv("GODARK_PRIVATE_KEY"),
+                BaseURL:    os.Getenv("GODARK_EDGE_URL"),
     })
     if err != nil {
         log.Fatal(err)
