@@ -48,7 +48,7 @@ This file lists names only.
 Hosted key-pair auth: `GODARK_API_KEY_ID`, `GODARK_PRIVATE_KEY`,
 `GODARK_PRIVATE_KEY`. WebSocket login signs `GET /ws/v1` and returns the
 account. Protected REST signs every request
-(`API-Key`, `API-Signature`, `API-Timestamp`, `API-Signature`) and does not
+(`API-Key`, `API-Timestamp`, and `API-Signature`) and does not
 call `/api/v1/auth/token`. REST requires `GODARK_ACCOUNT` because the edge
 does not return a JWT. Localnet account:
 `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`. Also `GODARK_EDGE_URL`,
