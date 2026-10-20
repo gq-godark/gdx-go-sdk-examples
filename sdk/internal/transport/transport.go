@@ -626,14 +626,8 @@ func (t *Transport) resolveLocked(msg Message) bool {
 	if corr != "" {
 		return false
 	}
-	// No correlation id on the reply: deliver only when exactly one encrypted
-	// command is in flight.
-	if len(t.byCorr) == 1 {
-		for _, ch := range t.byCorr {
-			t.deliverLocked(ch, msg)
-			return true
-		}
-	}
+	// No correlation id on the reply: only the unkeyed single slot may take
+	// it. A keyed waiter never completes on an uncorrelated reply.
 	if t.pending != nil {
 		select {
 		case t.pending <- msg:
@@ -1258,7 +1252,17 @@ func normalizeInboundMessage(msg Message) Message {
 		return Message{"type": "ack", "success": true}
 
 	case op == "order.place" || op == "order.cancel" || op == "order.modify" ||
-		op == "order.mass_quote" || op == "order.batch_cancel" || op == "order.batch_modify":
+		op == "order.mass_quote" || op == "order.batch_cancel" || op == "order.batch_modify" ||
+		op == "order.encrypted":
+		// Edge replies to a binary encrypted order echo op order.encrypted
+		// with id = the decimal header correlation id.
+		var corr any
+		if data != nil {
+			corr = data["correlation_id"]
+		}
+		if corr == nil && op == "order.encrypted" && wireID != "" && isAllDigits(wireID) {
+			corr = wireID
+		}
 		if code != 0 {
 			errText := message
 			if errText == "" {
@@ -1266,7 +1270,18 @@ func normalizeInboundMessage(msg Message) Message {
 			}
 			// wire_id lets a concurrent command's error route to its waiter
 			// even when the edge omits the header correlation id on rejects.
-			return Message{"type": "error", "message": errText, "wire_id": wireID}
+			out := Message{"type": "error", "message": errText, "wire_id": wireID}
+			if corr != nil {
+				out["correlation_id"] = corr
+			}
+			if ec := stringFromAny(msg["error_code"]); ec != "" {
+				out["error_code"] = ec
+			} else if data != nil {
+				if ec := stringFromAny(data["error_code"]); ec != "" {
+					out["error_code"] = ec
+				}
+			}
+			return out
 		}
 		if data == nil {
 			return Message{"type": "error", "message": "invalid order response", "wire_id": wireID}

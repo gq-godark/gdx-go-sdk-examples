@@ -111,7 +111,9 @@ type ClientConfig struct {
 	APIKey string
 
 	// APIKeyID and PrivateKey are the Ed25519 API key. PrivateKey is a
-	// PKCS#8 PEM string or a path to a PEM file. On Connect the client signs
+	// PKCS#8 PEM string or a path to a PEM file. An empty PrivateKey with a
+	// set APIKeyID reads GODARK_/GDX_PRIVATE_KEY, then
+	// GODARK_/GDX_PRIVATE_KEY_PATH. On Connect the client signs
 	// GET /ws/v1 and sends api_key, timestamp, and signature.
 	APIKeyID   string
 	PrivateKey string
@@ -2269,18 +2271,22 @@ func (c *GodarkClient) resolveSymbol(symbol string) (int64, error) {
 	return id, nil
 }
 
+// resolvePrivateKey returns PEM text from explicit (PEM or file path), else
+// GODARK_/GDX_PRIVATE_KEY (PEM or path), else GODARK_/GDX_PRIVATE_KEY_PATH.
 func resolvePrivateKey(explicit string) (string, error) {
 	raw := strings.TrimSpace(explicit)
-	if raw == "" {
-		for _, key := range []string{"GODARK_PRIVATE_KEY", "GDX_PRIVATE_KEY"} {
-			if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-				raw = v
-				break
-			}
+	for _, key := range []string{"GODARK_PRIVATE_KEY", "GDX_PRIVATE_KEY", "GODARK_PRIVATE_KEY_PATH", "GDX_PRIVATE_KEY_PATH"} {
+		if raw != "" {
+			break
 		}
+		raw = strings.TrimSpace(os.Getenv(key))
 	}
 	if raw == "" {
-		return "", errors.New("private key is required when using APIKeyID")
+		return "", errors.New("private key is required when using APIKeyID (set PrivateKey, GDX_PRIVATE_KEY, or GDX_PRIVATE_KEY_PATH)")
+	}
+	// .env files often store the PEM on one line with literal \n escapes.
+	if strings.Contains(raw, "BEGIN") && !strings.Contains(raw, "\n") {
+		raw = strings.ReplaceAll(raw, `\n`, "\n")
 	}
 	if strings.Contains(raw, "BEGIN") {
 		return raw, nil
@@ -2335,7 +2341,7 @@ func resolveAuthToken(cfg ClientConfig) (string, error) {
 	if creds.legacyToken != "" {
 		return creds.legacyToken, nil
 	}
-	// Key-triple clients mint a JWT at Connect; constructor must not embed the secret.
+	// Key-pair clients sign each login; there is no static token.
 	return "", nil
 }
 
