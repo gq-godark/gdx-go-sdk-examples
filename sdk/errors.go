@@ -1,6 +1,9 @@
 package godark
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 // Error hierarchy mirrors python / rust / js. All concrete error types embed
 // baseError so callers can type-assert via errors.As with a specific subtype:
@@ -152,6 +155,20 @@ func (e *UnknownOutcomeError) Unwrap() error {
 		return nil
 	}
 	return e.Query
+}
+
+// RateLimitError is a login or reconnect rate limit. RetryAfter is the
+// minimum wait before the next login or reconnect. Place is not retried.
+type RateLimitError struct {
+	baseError
+	RetryAfter time.Duration
+}
+
+func newRateLimitError(msg string, retryAfter time.Duration) *RateLimitError {
+	return &RateLimitError{
+		baseError:  baseError{Kind: "RateLimitError", Message: msg},
+		RetryAfter: retryAfter,
+	}
 }
 
 // PlaceMayRetry reports whether a failed place confirmed that the client

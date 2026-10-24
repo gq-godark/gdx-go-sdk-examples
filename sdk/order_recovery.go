@@ -60,11 +60,33 @@ func requireClientOrderID(raw string) (string, error) {
 	return id, nil
 }
 
+// placeClientOrderID resolves the sealed client id. The request field wins.
+// Options.ClientOrderID is the fallback. extra is the REST outer field, used
+// only when both of those are empty. Two different non-empty values is an error.
 func placeClientOrderID(req PlaceOrderRequest, extra string) (string, error) {
-	if req.ClientOrderID != "" {
-		return normalizeClientOrderID(req.ClientOrderID)
+	field, err := normalizeClientOrderID(req.ClientOrderID)
+	if err != nil {
+		return "", err
 	}
-	return normalizeClientOrderID(extra)
+	opt, err := normalizeClientOrderID(req.Options.ClientOrderID)
+	if err != nil {
+		return "", err
+	}
+	outer, err := normalizeClientOrderID(extra)
+	if err != nil {
+		return "", err
+	}
+	resolved := ""
+	for _, id := range []string{field, opt, outer} {
+		if id == "" {
+			continue
+		}
+		if resolved != "" && id != resolved {
+			return "", errors.New("client_order_id values on the request differ")
+		}
+		resolved = id
+	}
+	return resolved, nil
 }
 
 func withPlaceClientOrderID(opts PlaceOrderOptions, clientOrderID string) PlaceOrderOptions {
@@ -154,9 +176,15 @@ func isUnknownPlaceOutcome(err error) bool {
 	if err == nil {
 		return false
 	}
+	var ns *rest.NotSentError
+	if errors.As(err, &ns) {
+		return false
+	}
 	var oe *OrderError
 	if errors.As(err, &oe) {
-		return false
+		// SYSTEM_UNAVAILABLE means the place may have reached the sequencer.
+		// Every other business code, including an unknown one, is final.
+		return oe.ErrorCode == "SYSTEM_UNAVAILABLE"
 	}
 	var nf *OrderNotFoundError
 	if errors.As(err, &nf) {
@@ -180,7 +208,13 @@ func isUnknownPlaceOutcome(err error) bool {
 	}
 	var env *rest.EnvelopeError
 	if errors.As(err, &env) {
-		return false
+		// 1500 here is the synthetic "missing data object" failure, and a
+		// server envelope with that code. The body was not a definitive ack.
+		return env.Code == 1500
+	}
+	var decode *rest.DecodeError
+	if errors.As(err, &decode) {
+		return decode.Status >= 200 && decode.Status < 300
 	}
 	var httpStatus *rest.StatusError
 	if errors.As(err, &httpStatus) {
@@ -202,6 +236,13 @@ func isUnknownPlaceOutcome(err error) bool {
 
 // isTransportFailure classifies network and timeout errors by type.
 func isTransportFailure(err error) bool {
+	if isDialFailure(err) {
+		return false
+	}
+	var ns *rest.NotSentError
+	if errors.As(err, &ns) {
+		return false
+	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
 		errors.Is(err, transport.ErrClosed) || errors.Is(err, transport.ErrCommandTimeout) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
@@ -212,10 +253,16 @@ func isTransportFailure(err error) bool {
 	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return true
+		return !isDialFailure(ue.Err)
 	}
 	var ne net.Error
 	return errors.As(err, &ne)
+}
+
+// isDialFailure is a TCP dial that failed before the request was written.
+func isDialFailure(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }
 
 // recoveryContext is a fresh context for the recovery Get Order. The place

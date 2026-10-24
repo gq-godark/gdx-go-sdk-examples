@@ -13,8 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,12 +33,50 @@ func (e *EnvelopeError) Error() string {
 }
 
 // StatusError is an HTTP response that is not 2xx. Status 408, 500, 502,
-// 503, and 504 on place are an unknown outcome.
+// 503, and 504 on place are an unknown outcome. RetryAfter is set from the
+// Retry-After header on HTTP 429. A place 429 stays final.
 type StatusError struct {
 	Status int
 	Method string
 	URL    string
 	Body   string
+	// RetryAfter is the Retry-After delay. Zero when the header is absent.
+	RetryAfter time.Duration
+}
+
+// NotSentError means the HTTP request was not written. A dial failure and a
+// context that is already done before Do use this type. Place recovery does
+// not query after it.
+type NotSentError struct {
+	Err error
+}
+
+func (e *NotSentError) Error() string {
+	if e == nil || e.Err == nil {
+		return "request was not sent"
+	}
+	return e.Err.Error()
+}
+
+func (e *NotSentError) Unwrap() error { return e.Err }
+
+// DecodeError is a 2xx body that is not JSON. On place, that outcome is unknown.
+type DecodeError struct {
+	Status int
+	Method string
+	URL    string
+	Err    error
+}
+
+func (e *DecodeError) Error() string {
+	return fmt.Sprintf("%s %s: bad JSON (status %d): %v", e.Method, e.URL, e.Status, e.Err)
+}
+
+func (e *DecodeError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
 }
 
 func (e *StatusError) Error() string {
@@ -134,9 +174,18 @@ func (t *Transport) doJSONValue(ctx context.Context, method, path string, signer
 		signer.Apply(req, signedPath, bodyBytes, time.Now().UnixMilli())
 	}
 
+	// A context that is already done never reaches the socket.
+	if err := ctx.Err(); err != nil {
+		return nil, &NotSentError{Err: fmt.Errorf("%s %s: %w", method, u, err)}
+	}
+
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", method, u, err)
+		wrapped := fmt.Errorf("%s %s: %w", method, u, err)
+		if isDialFailure(err) {
+			return nil, &NotSentError{Err: wrapped}
+		}
+		return nil, wrapped
 	}
 	defer resp.Body.Close()
 
@@ -145,19 +194,49 @@ func (t *Transport) doJSONValue(ctx context.Context, method, path string, signer
 		return nil, fmt.Errorf("read response: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return nil, &StatusError{
+		se := &StatusError{
 			Status: resp.StatusCode,
 			Method: method,
 			URL:    u,
 			Body:   strings.TrimSpace(string(respBody)),
 		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			if d, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
+				se.RetryAfter = d
+			}
+		}
+		return nil, se
 	}
 
 	var out any
 	if err := json.Unmarshal(respBody, &out); err != nil {
-		return nil, fmt.Errorf("%s %s: bad JSON (status %d): %w", method, u, resp.StatusCode, err)
+		return nil, &DecodeError{Status: resp.StatusCode, Method: method, URL: u, Err: err}
 	}
 	return out, nil
+}
+
+func isDialFailure(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+// parseRetryAfter reads a delta-seconds or HTTP-date Retry-After value.
+func parseRetryAfter(h string) (time.Duration, bool) {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(h); err == nil && n >= 0 {
+		return time.Duration(n) * time.Second, true
+	}
+	if t, err := http.ParseTime(h); err == nil {
+		d := time.Until(t)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
 }
 
 func unwrap(env map[string]any) (map[string]any, error) {

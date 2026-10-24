@@ -884,7 +884,7 @@ func (m *MarketDataClient) reconnectLoop() {
 		}
 
 		if delay := currentReconnectBackoff(attempt); delay > 0 {
-			time.Sleep(delay)
+			sleepFor(delay)
 		}
 		attempt++
 

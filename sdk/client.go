@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"strconv"
@@ -172,6 +173,27 @@ type ClientConfig struct {
 	// Confirmation is Book. Nil uses the command timeout (30s by default).
 	// When set, the duration must be greater than zero.
 	PlaceOrderTerminalTimeout *time.Duration
+}
+
+// String redacts PrivateKey. fmt uses it for %v and %+v.
+func (c ClientConfig) String() string {
+	c.PrivateKey = redactSecret(c.PrivateKey)
+	type alias ClientConfig
+	return fmt.Sprintf("%+v", alias(c))
+}
+
+// GoString redacts PrivateKey. fmt uses it for %#v.
+func (c ClientConfig) GoString() string {
+	c.PrivateKey = redactSecret(c.PrivateKey)
+	type alias ClientConfig
+	return fmt.Sprintf("%#v", alias(c))
+}
+
+func redactSecret(v string) string {
+	if v == "" {
+		return ""
+	}
+	return "[redacted]"
 }
 
 // PlaceOrderConfirmation selects the PlaceOrder completion boundary.
@@ -386,15 +408,36 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 	return c, nil
 }
 
-func defaultReconnectBackoff(attempt int) time.Duration {
-	if attempt <= 0 {
-		return time.Second
+const (
+	reconnectBase = time.Second
+	reconnectCap  = 30 * time.Second
+	// maxLoginRateRetries is how many times login waits after HTTP-style 429
+	// before Connect returns the rate-limit error.
+	maxLoginRateRetries = 3
+)
+
+// reconnectUpperBound is min(cap, base*2^attempt). Attempt 0 is one second.
+func reconnectUpperBound(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
 	}
-	d := time.Second << attempt
-	if d > 30*time.Second {
-		return 30 * time.Second
+	if attempt > 16 {
+		attempt = 16
+	}
+	d := reconnectBase << attempt
+	if d <= 0 || d > reconnectCap {
+		return reconnectCap
 	}
 	return d
+}
+
+// defaultReconnectBackoff is full jitter: a delay in [0, reconnectUpperBound].
+func defaultReconnectBackoff(attempt int) time.Duration {
+	upper := reconnectUpperBound(attempt)
+	if upper <= 0 {
+		return 0
+	}
+	return time.Duration(jitterInt63n(int64(upper) + 1))
 }
 
 type reconnectBackoffFunc func(attempt int) time.Duration
@@ -405,6 +448,8 @@ var reconnectBackoff atomic.Value
 
 func init() {
 	reconnectBackoff.Store(reconnectBackoffFunc(defaultReconnectBackoff))
+	sleepHook.Store(time.Sleep)
+	jitterRNG.r = rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0x9e3779b97f4a7c15))
 }
 
 func currentReconnectBackoff(attempt int) time.Duration {
@@ -413,6 +458,53 @@ func currentReconnectBackoff(attempt int) time.Duration {
 		return defaultReconnectBackoff(attempt)
 	}
 	return fn(attempt)
+}
+
+// reconnectDelay is the jitter delay, and at least minWait when Retry-After
+// is set. Place never uses this.
+func reconnectDelay(attempt int, minWait time.Duration) time.Duration {
+	d := currentReconnectBackoff(attempt)
+	if d < minWait {
+		return minWait
+	}
+	return d
+}
+
+var sleepHook atomic.Value // func(time.Duration)
+
+func sleepFor(d time.Duration) {
+	fn, _ := sleepHook.Load().(func(time.Duration))
+	if fn == nil || d <= 0 {
+		if d > 0 {
+			time.Sleep(d)
+		}
+		return
+	}
+	fn(d)
+}
+
+// jitterRNG is the seeded source for reconnect and login full jitter.
+var jitterRNG struct {
+	mu sync.Mutex
+	r  *rand.Rand
+}
+
+func jitterInt63n(n int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	jitterRNG.mu.Lock()
+	defer jitterRNG.mu.Unlock()
+	if jitterRNG.r == nil {
+		jitterRNG.r = rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 1))
+	}
+	return jitterRNG.r.Int64N(n)
+}
+
+func setJitterSeed(seed uint64) {
+	jitterRNG.mu.Lock()
+	jitterRNG.r = rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+	jitterRNG.mu.Unlock()
 }
 
 // UserUUID returns the authenticated user's canonical UUID. Empty until
@@ -485,31 +577,9 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 		return newConnectionError(err.Error())
 	}
 
-	var auth transport.Message
-	var err error
-	if c.apiKeyID != "" && c.privateKey != nil {
-		ts := time.Now().UnixMilli()
-		sig := rest.Sign(c.privateKey, ts, "GET", "/ws/v1", nil)
-		auth, err = c.transport.AuthenticateSigned(ctx, c.apiKeyID, ts, sig)
-	} else {
-		loginToken, tokenErr := c.resolveLoginToken()
-		if tokenErr != nil {
-			_ = c.disconnectInternal()
-			return newAuthenticationError(tokenErr.Error())
-		}
-		auth, err = c.transport.Authenticate(ctx, loginToken)
-	}
+	auth, err := c.loginWithRateLimit(ctx)
 	if err != nil {
-		_ = c.disconnectInternal()
-		return newAuthenticationError(err.Error())
-	}
-	if success, _ := auth["success"].(bool); !success {
-		_ = c.disconnectInternal()
-		msg, _ := auth["error"].(string)
-		if msg == "" {
-			msg = "authentication failed"
-		}
-		return newAuthenticationError(msg)
+		return err
 	}
 
 	account := stringValue(auth["account"])
@@ -609,6 +679,79 @@ func (c *GodarkClient) sessionSeqsSnapshot() []uint64 {
 	out := make([]uint64, len(c.sessionSeqs))
 	copy(out, c.sessionSeqs)
 	return out
+}
+
+// loginWithRateLimit sends login and, on 429 or 1429, waits at least
+// Retry-After before the next attempt. The wait is full jitter with that
+// floor. A place is never retried here.
+func (c *GodarkClient) loginWithRateLimit(ctx context.Context) (transport.Message, error) {
+	for loginTry := 0; ; loginTry++ {
+		auth, err := c.authenticateOnce(ctx)
+		if err != nil {
+			_ = c.disconnectInternal()
+			return nil, newAuthenticationError(err.Error())
+		}
+		if success, _ := auth["success"].(bool); success {
+			return auth, nil
+		}
+		retryAfter, limited := authRetryAfter(auth)
+		if limited && loginTry < maxLoginRateRetries {
+			sleepFor(reconnectDelay(loginTry, retryAfter))
+			if ctx.Err() != nil {
+				_ = c.disconnectInternal()
+				return nil, newAuthenticationError(ctx.Err().Error())
+			}
+			continue
+		}
+		_ = c.disconnectInternal()
+		msg, _ := auth["error"].(string)
+		if msg == "" {
+			msg = "authentication failed"
+		}
+		if limited {
+			return nil, newRateLimitError(msg, retryAfter)
+		}
+		return nil, newAuthenticationError(msg)
+	}
+}
+
+func (c *GodarkClient) authenticateOnce(ctx context.Context) (transport.Message, error) {
+	if c.apiKeyID != "" && c.privateKey != nil {
+		ts := time.Now().UnixMilli()
+		sig := rest.Sign(c.privateKey, ts, "GET", "/ws/v1", nil)
+		return c.transport.AuthenticateSigned(ctx, c.apiKeyID, ts, sig)
+	}
+	loginToken, tokenErr := c.resolveLoginToken()
+	if tokenErr != nil {
+		return nil, tokenErr
+	}
+	return c.transport.Authenticate(ctx, loginToken)
+}
+
+// authRetryAfter reports a login rate limit. Retry-After is seconds.
+// retry_after_ms is milliseconds. Codes 429 and 1429 are rate limits.
+func authRetryAfter(auth transport.Message) (time.Duration, bool) {
+	if auth == nil {
+		return 0, false
+	}
+	code := 0
+	switch v := auth["code"].(type) {
+	case int:
+		code = v
+	case int64:
+		code = int(v)
+	case float64:
+		code = int(v)
+	}
+	d, hasDelay := auth["retry_after"].(time.Duration)
+	limited := code == 429 || code == 1429
+	if !limited {
+		return 0, false
+	}
+	if !hasDelay {
+		return 0, true
+	}
+	return d, true
 }
 
 func (c *GodarkClient) disconnectInternal() error {
@@ -812,24 +955,20 @@ func (c *GodarkClient) GetOrderByClientID(ctx context.Context, clientOrderID str
 
 // recoveryGetOrder runs Get Order by client id after an unknown place. When
 // the socket dropped and auto-reconnect is on, it waits for the reconnect
-// first. The wait and the query each get a fresh commandTimeout budget; the
-// place context is not reused.
+// first. The query uses a fresh commandTimeout budget; the place context is
+// not reused. A Get that was sent is not repeated. A second try happens only
+// when the first Get was not sent (ConnectionError.notSent or ensureReady).
 func (c *GodarkClient) recoveryGetOrder(clientOrderID, symbol string) (*OrderRow, error) {
-	waitCtx, cancelWait := recoveryContext(c.commandTimeout)
-	err := c.waitReadyForRecovery(waitCtx)
-	cancelWait()
-	if err != nil {
-		return nil, err
-	}
 	ctx, cancel := recoveryContext(c.commandTimeout)
 	defer cancel()
+	if err := c.waitReadyForRecovery(ctx); err != nil {
+		return nil, err
+	}
 	for {
 		row, err := c.queryOrder(ctx, 0, clientOrderID, symbol)
-		if err == nil || !c.retryRecoveryQuery(err) {
+		if err == nil || !c.recoveryQueryNotSent(err) {
 			return row, err
 		}
-		// The socket dropped again (or the old one was still closing): wait
-		// for the next session inside the same query budget.
 		select {
 		case <-ctx.Done():
 			return nil, err
@@ -851,13 +990,18 @@ func (c *GodarkClient) recoveryReady() bool {
 	return c.ensureReady() == nil && c.transport.IsConnected()
 }
 
-func (c *GodarkClient) retryRecoveryQuery(err error) bool {
+// recoveryQueryNotSent is true when Get Order failed before the frame was
+// written. A failure after send is an unknown outcome, not another Get.
+func (c *GodarkClient) recoveryQueryNotSent(err error) bool {
 	if !c.autoReconnectActive() {
 		return false
 	}
 	var ce *ConnectionError
+	if errors.As(err, &ce) {
+		return ce.notSent
+	}
 	var se *SessionError
-	return errors.As(err, &ce) || errors.As(err, &se)
+	return errors.As(err, &se)
 }
 
 func (c *GodarkClient) waitReadyForRecovery(ctx context.Context) error {
@@ -1371,9 +1515,13 @@ func (c *GodarkClient) handleSessionEstablished(msg transport.Message) {
 }
 
 func (c *GodarkClient) handleRekeyRequired(msg transport.Message) {
-	// HPKE rekey re-runs the complete binary setup. Failures surface via OnError.
+	_ = msg
+	// Drop the session before failing waiters so recovery does not Get on
+	// the old keys. The place was already written, so the outcome is unknown
+	// and recovery sends one Get after setup finishes.
+	c.session.Reset()
+	c.transport.FailInFlightCommands()
 	go func() {
-		c.session.Reset()
 		if err := c.setupHpkeSession(context.Background()); err != nil {
 			c.emitError(err)
 		}
@@ -1426,6 +1574,7 @@ func (c *GodarkClient) reconnectLoop() {
 	}()
 
 	attempt := 0
+	nextMin := time.Duration(0)
 	for {
 		c.mu.RLock()
 		intentional := c.intentionalClose
@@ -1435,8 +1584,10 @@ func (c *GodarkClient) reconnectLoop() {
 			return
 		}
 
-		if delay := currentReconnectBackoff(attempt); delay > 0 {
-			time.Sleep(delay)
+		delay := reconnectDelay(attempt, nextMin)
+		nextMin = 0
+		if delay > 0 {
+			sleepFor(delay)
 		}
 		attempt++
 
@@ -1444,6 +1595,10 @@ func (c *GodarkClient) reconnectLoop() {
 		err := c.connectSession(ctx)
 		cancel()
 		if err != nil {
+			var rl *RateLimitError
+			if errors.As(err, &rl) && rl.RetryAfter > nextMin {
+				nextMin = rl.RetryAfter
+			}
 			continue
 		}
 
@@ -2290,6 +2445,12 @@ func resolvePrivateKey(explicit string) (string, error) {
 	}
 	if strings.Contains(raw, "BEGIN") {
 		return raw, nil
+	}
+	if _, statErr := os.Stat(raw); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "", fmt.Errorf("private key is not PKCS#8 PEM text and is not a readable file (code ENOENT, length %d)", len(raw))
+		}
+		return "", fmt.Errorf("read private key failed (length %d)", len(raw))
 	}
 	b, err := os.ReadFile(raw)
 	if err != nil {

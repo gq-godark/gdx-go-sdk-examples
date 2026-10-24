@@ -83,6 +83,20 @@ type RestClientConfig struct {
 	HTTPClient *http.Client
 }
 
+// String redacts PrivateKey. fmt uses it for %v and %+v.
+func (c RestClientConfig) String() string {
+	c.PrivateKey = redactSecret(c.PrivateKey)
+	type alias RestClientConfig
+	return fmt.Sprintf("%+v", alias(c))
+}
+
+// GoString redacts PrivateKey. fmt uses it for %#v.
+func (c RestClientConfig) GoString() string {
+	c.PrivateKey = redactSecret(c.PrivateKey)
+	type alias RestClientConfig
+	return fmt.Sprintf("%#v", alias(c))
+}
+
 // restRecoveryTimeout is the fresh budget for the Get Order that follows an
 // unknown REST place (HTTP 408 / 5xx / network failure).
 const restRecoveryTimeout = 45 * time.Second

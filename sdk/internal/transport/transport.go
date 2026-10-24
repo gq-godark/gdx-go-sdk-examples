@@ -28,6 +28,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -739,6 +740,13 @@ func isHex(s string) bool {
 	return true
 }
 
+// FailInFlightCommands fails command waiters and leaves the socket open.
+// Rekey uses this so a place that was already written becomes an unknown
+// outcome and runs one Get Order after the new session is up.
+func (t *Transport) FailInFlightCommands() {
+	t.rejectPending(errors.New("rekey invalidated in-flight command"))
+}
+
 // rejectPending fails any in-flight command/subscribe waiter with err.
 func (t *Transport) rejectPending(err error) {
 	t.pendingMu.Lock()
@@ -1178,11 +1186,16 @@ func normalizeInboundMessage(msg Message) Message {
 			if errText == "" {
 				errText = "authentication failed"
 			}
-			return Message{
+			out := Message{
 				"type":    "auth_result",
 				"success": false,
 				"error":   errText,
+				"code":    code,
 			}
+			if d, ok := retryAfterFromData(data); ok {
+				out["retry_after"] = d
+			}
+			return out
 		}
 		if data != nil {
 			out := Message{
@@ -1344,6 +1357,56 @@ func normalizeInboundMessage(msg Message) Message {
 	}
 
 	return msg
+}
+
+// retryAfterFromData reads a login rate-limit delay. retry_after_ms is
+// milliseconds. Retry-After and retry_after are seconds, matching the HTTP header.
+func retryAfterFromData(data map[string]any) (time.Duration, bool) {
+	if data == nil {
+		return 0, false
+	}
+	if n, ok := jsonNumber(data["retry_after_ms"]); ok {
+		if n < 0 {
+			n = 0
+		}
+		return time.Duration(n) * time.Millisecond, true
+	}
+	for _, key := range []string{"Retry-After", "retry_after"} {
+		if n, ok := jsonNumber(data[key]); ok {
+			if n < 0 {
+				n = 0
+			}
+			return time.Duration(n) * time.Second, true
+		}
+		if s, ok := data[key].(string); ok {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			n, err := strconv.Atoi(s)
+			if err != nil || n < 0 {
+				continue
+			}
+			return time.Duration(n) * time.Second, true
+		}
+	}
+	return 0, false
+}
+
+func jsonNumber(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func stringFromAny(v any) string {
