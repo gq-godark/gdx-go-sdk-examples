@@ -470,6 +470,14 @@ func BuildGetOrderRequest(userUUID, correlationID []byte, orderID uint64, client
 // ORDER_NOT_FOUND is authoritative only when carried by an explicit ack.
 func ParsePrivateGetOrder(messageType string, plaintext []byte) (*OrderRow, error) {
 	mt := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(messageType)), "-", "_")
+	if mt == "ack" || mt == "get_order" || mt == "" {
+		// Field 2 of GetOrderReply is the order. The legacy NodeResponse
+		// unwrapper reads that same tag as a fill, so the ack parser says
+		// the body is not an ack. The bytes are the private order.
+		if row, err := orderRowFromGetOrderReply(plaintext); err == nil && row != nil && row.OrderID != "" {
+			return row, nil
+		}
+	}
 	switch mt {
 	case "ack":
 		return nil, orderResultFromAckPlaintext(plaintext)
