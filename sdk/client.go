@@ -2,10 +2,12 @@ package godark
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"strconv"
@@ -102,21 +104,20 @@ func (e Environment) normalize() Environment {
 type TransportConfig = transport.Config
 
 // ClientConfig holds the constructor arguments for NewClient. Either APIKey
-// (legacy single opaque key) OR APIKeyID + APISecret (key-pair) must be set.
+// (legacy single opaque key) OR APIKeyID + PrivateKey (Ed25519) must be set.
 type ClientConfig struct {
 	// APIKey is the legacy single-token auth value. Set this OR
-	// (APIKeyID + APISecret), not both. Legacy keys (e.g. local
+	// (APIKeyID + PrivateKey), not both. Legacy keys (e.g. local
 	// `test-key-*`) are sent as the WebSocket login token as-is.
 	APIKey string
 
-	// APIKeyID / APISecret / Passphrase are the modern key-pair credentials.
-	// All three must be set together (Passphrase may also come from
-	// GODARK_PASSPHRASE / GDX_PASSPHRASE). On Connect the client mints
-	// POST /api/v1/auth/token (client_credentials) and logs in with the
-	// returned access_token — the raw key triple is never sent on the socket.
+	// APIKeyID and PrivateKey are the Ed25519 API key. PrivateKey is a
+	// PKCS#8 PEM string or a path to a PEM file. An empty PrivateKey with a
+	// set APIKeyID reads GODARK_/GDX_PRIVATE_KEY, then
+	// GODARK_/GDX_PRIVATE_KEY_PATH. On Connect the client signs
+	// GET /ws/v1 and sends api_key, timestamp, and signature.
 	APIKeyID   string
-	APISecret  string
-	Passphrase string
+	PrivateKey string
 
 	// Environment selects a named deployment. Defaults to EnvironmentTestnet
 	// (zero value), which supplies the public testnet edge URL and HPKE
@@ -146,6 +147,11 @@ type ClientConfig struct {
 	// running against a non-prod edge with a custom symbol set.
 	SymbolMap map[string]int64
 
+	// DefaultSymbol is the header symbol for Get Order when no order symbol
+	// is known. Empty uses BTC-USDC-PERP when present, else the lowest id in
+	// SymbolMap.
+	DefaultSymbol string
+
 	// Transport tunes WebSocket transport behaviour (TLS, timeouts, etc.).
 	// Zero-value defaults are reasonable.
 	Transport transport.Config
@@ -167,6 +173,27 @@ type ClientConfig struct {
 	// Confirmation is Book. Nil uses the command timeout (30s by default).
 	// When set, the duration must be greater than zero.
 	PlaceOrderTerminalTimeout *time.Duration
+}
+
+// String redacts PrivateKey. fmt uses it for %v and %+v.
+func (c ClientConfig) String() string {
+	c.PrivateKey = redactSecret(c.PrivateKey)
+	type alias ClientConfig
+	return fmt.Sprintf("%+v", alias(c))
+}
+
+// GoString redacts PrivateKey. fmt uses it for %#v.
+func (c ClientConfig) GoString() string {
+	c.PrivateKey = redactSecret(c.PrivateKey)
+	type alias ClientConfig
+	return fmt.Sprintf("%#v", alias(c))
+}
+
+func redactSecret(v string) string {
+	if v == "" {
+		return ""
+	}
+	return "[redacted]"
 }
 
 // PlaceOrderConfirmation selects the PlaceOrder completion boundary.
@@ -217,14 +244,17 @@ type placeOutcomeWaiter struct {
 type GodarkClient struct {
 	authToken       string
 	apiKeyID        string
-	apiSecret       string
-	passphrase      string
+	privateKey      ed25519.PrivateKey
 	httpClient      *http.Client
 	baseURL         string
 	fallbackAccount string
 	symbolMap       map[string]int64
+	defaultSymbol   string
 	instrumentDecs  map[string]InstrumentDecimals
 	bufSize         int
+	// commandTimeout is the budget for each step of place recovery
+	// (reconnect wait, then Get Order).
+	commandTimeout time.Duration
 
 	transport *transport.Transport
 	session   *session.CryptoSession
@@ -237,8 +267,10 @@ type GodarkClient struct {
 	accountID      string
 	loginSessionID string
 	tokenExpiresAt string
-	cancelOnDisc   bool
 	connected      bool
+	// sessionSeqs keeps the last maxSessionSeqs encrypted-push session_seq
+	// values for live diagnostics.
+	sessionSeqs []uint64
 
 	// per-stream queues + callbacks
 	orderQueue              chan *OrderUpdate
@@ -247,7 +279,7 @@ type GodarkClient struct {
 	systemHealthQueue       chan *SystemHealthUpdate
 	balanceQueue            chan *BalanceUpdate
 	marginAlertQueue        chan *MarginAlert
-	accountMarginQueue      chan *AccountMarginUpdate
+	accountSummaryQueue     chan *AccountSummaryUpdate
 	fundingRateQueue        chan *FundingRateUpdate
 	settlementQueue         chan *SettlementUpdate
 	leverageSettingsQueue   chan *LeverageSettings
@@ -261,7 +293,7 @@ type GodarkClient struct {
 	healthCallbacks             []func(*SystemHealthUpdate)
 	balanceCallbacks            []func(*BalanceUpdate)
 	marginCallbacks             []func(*MarginAlert)
-	accountMarginCallbacks      []func(*AccountMarginUpdate)
+	accountSummaryCallbacks     []func(*AccountSummaryUpdate)
 	fundingCallbacks            []func(*FundingRateUpdate)
 	settlementCBs               []func(*SettlementUpdate)
 	leverageSettingsCallbacks   []func(*LeverageSettings)
@@ -322,10 +354,11 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 		cfg.Transport.HTTPClient = cfg.HTTPClient
 	}
 
-	terminalTimeout := 30 * time.Second
+	commandTimeout := 30 * time.Second
 	if cfg.Transport.CommandTimeout > 0 {
-		terminalTimeout = cfg.Transport.CommandTimeout
+		commandTimeout = cfg.Transport.CommandTimeout
 	}
+	terminalTimeout := commandTimeout
 	if cfg.PlaceOrderTerminalTimeout != nil {
 		if *cfg.PlaceOrderTerminalTimeout <= 0 {
 			return nil, errors.New("PlaceOrderTerminalTimeout must be greater than 0")
@@ -336,14 +369,15 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 	c := &GodarkClient{
 		authToken:               creds.legacyToken,
 		apiKeyID:                creds.apiKeyID,
-		apiSecret:               creds.apiSecret,
-		passphrase:              creds.passphrase,
+		privateKey:              creds.privateKey,
 		httpClient:              cfg.HTTPClient,
 		baseURL:                 baseURL,
 		fallbackAccount:         fallbackAccount,
 		symbolMap:               symbolMap,
+		defaultSymbol:           strings.TrimSpace(cfg.DefaultSymbol),
 		instrumentDecs:          make(map[string]InstrumentDecimals),
 		bufSize:                 bufSize,
+		commandTimeout:          commandTimeout,
 		placeTerminalTimeout:    terminalTimeout,
 		hpkeStaticKey:           resolveHpkeStaticPublicKey(cfg.HpkeStaticPublicKeyHex, pinEnv),
 		session:                 &session.CryptoSession{},
@@ -356,7 +390,7 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 		systemHealthQueue:       make(chan *SystemHealthUpdate, bufSize),
 		balanceQueue:            make(chan *BalanceUpdate, bufSize),
 		marginAlertQueue:        make(chan *MarginAlert, bufSize),
-		accountMarginQueue:      make(chan *AccountMarginUpdate, bufSize),
+		accountSummaryQueue:     make(chan *AccountSummaryUpdate, bufSize),
 		fundingRateQueue:        make(chan *FundingRateUpdate, bufSize),
 		settlementQueue:         make(chan *SettlementUpdate, bufSize),
 		leverageSettingsQueue:   make(chan *LeverageSettings, bufSize),
@@ -374,15 +408,36 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 	return c, nil
 }
 
-func defaultReconnectBackoff(attempt int) time.Duration {
-	if attempt <= 0 {
-		return time.Second
+const (
+	reconnectBase = time.Second
+	reconnectCap  = 30 * time.Second
+	// maxLoginRateRetries is how many times login waits after HTTP-style 429
+	// before Connect returns the rate-limit error.
+	maxLoginRateRetries = 3
+)
+
+// reconnectUpperBound is min(cap, base*2^attempt). Attempt 0 is one second.
+func reconnectUpperBound(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
 	}
-	d := time.Second << attempt
-	if d > 30*time.Second {
-		return 30 * time.Second
+	if attempt > 16 {
+		attempt = 16
+	}
+	d := reconnectBase << attempt
+	if d <= 0 || d > reconnectCap {
+		return reconnectCap
 	}
 	return d
+}
+
+// defaultReconnectBackoff is full jitter: a delay in [0, reconnectUpperBound].
+func defaultReconnectBackoff(attempt int) time.Duration {
+	upper := reconnectUpperBound(attempt)
+	if upper <= 0 {
+		return 0
+	}
+	return time.Duration(jitterInt63n(int64(upper) + 1))
 }
 
 type reconnectBackoffFunc func(attempt int) time.Duration
@@ -393,6 +448,8 @@ var reconnectBackoff atomic.Value
 
 func init() {
 	reconnectBackoff.Store(reconnectBackoffFunc(defaultReconnectBackoff))
+	sleepHook.Store(time.Sleep)
+	jitterRNG.r = rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0x9e3779b97f4a7c15))
 }
 
 func currentReconnectBackoff(attempt int) time.Duration {
@@ -401,6 +458,53 @@ func currentReconnectBackoff(attempt int) time.Duration {
 		return defaultReconnectBackoff(attempt)
 	}
 	return fn(attempt)
+}
+
+// reconnectDelay is the jitter delay, and at least minWait when Retry-After
+// is set. Place never uses this.
+func reconnectDelay(attempt int, minWait time.Duration) time.Duration {
+	d := currentReconnectBackoff(attempt)
+	if d < minWait {
+		return minWait
+	}
+	return d
+}
+
+var sleepHook atomic.Value // func(time.Duration)
+
+func sleepFor(d time.Duration) {
+	fn, _ := sleepHook.Load().(func(time.Duration))
+	if fn == nil || d <= 0 {
+		if d > 0 {
+			time.Sleep(d)
+		}
+		return
+	}
+	fn(d)
+}
+
+// jitterRNG is the seeded source for reconnect and login full jitter.
+var jitterRNG struct {
+	mu sync.Mutex
+	r  *rand.Rand
+}
+
+func jitterInt63n(n int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	jitterRNG.mu.Lock()
+	defer jitterRNG.mu.Unlock()
+	if jitterRNG.r == nil {
+		jitterRNG.r = rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 1))
+	}
+	return jitterRNG.r.Int64N(n)
+}
+
+func setJitterSeed(seed uint64) {
+	jitterRNG.mu.Lock()
+	jitterRNG.r = rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+	jitterRNG.mu.Unlock()
 }
 
 // UserUUID returns the authenticated user's canonical UUID. Empty until
@@ -419,8 +523,9 @@ func (c *GodarkClient) Account() string {
 	return c.account
 }
 
-// AccountID, LoginSessionID, TokenExpiresAt, CancelOnDisconnect expose
-// optional auth-response fields the edge may have populated.
+// AccountID, LoginSessionID, and TokenExpiresAt expose optional
+// auth-response fields the edge may have populated. Disconnect does not
+// cancel resting orders.
 func (c *GodarkClient) AccountID() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -435,11 +540,6 @@ func (c *GodarkClient) TokenExpiresAt() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.tokenExpiresAt
-}
-func (c *GodarkClient) CancelOnDisconnect() bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.cancelOnDisc
 }
 
 // IsConnected reports whether the client completed Connect successfully.
@@ -473,27 +573,13 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 	// then falls back to the embedded symbol map and DefaultInstrumentDecimals.
 	_ = c.refreshInstruments(ctx)
 
-	loginToken, err := c.resolveLoginToken(ctx)
-	if err != nil {
-		return newAuthenticationError(err.Error())
-	}
-
 	if err := c.transport.Connect(ctx); err != nil {
 		return newConnectionError(err.Error())
 	}
 
-	auth, err := c.transport.Authenticate(ctx, loginToken)
+	auth, err := c.loginWithRateLimit(ctx)
 	if err != nil {
-		_ = c.disconnectInternal()
-		return newAuthenticationError(err.Error())
-	}
-	if success, _ := auth["success"].(bool); !success {
-		_ = c.disconnectInternal()
-		msg, _ := auth["error"].(string)
-		if msg == "" {
-			msg = "authentication failed"
-		}
-		return newAuthenticationError(msg)
+		return err
 	}
 
 	account := stringValue(auth["account"])
@@ -514,9 +600,6 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 	c.accountID = stringValue(auth["account_id"])
 	c.loginSessionID = stringValue(auth["session_id"])
 	c.tokenExpiresAt = stringValue(auth["token_expires_at"])
-	if v, ok := auth["cancel_on_disconnect"].(bool); ok {
-		c.cancelOnDisc = v
-	}
 	c.mu.Unlock()
 
 	connID := coerceUint64(auth["conn_id"])
@@ -542,6 +625,133 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 // from multiple goroutines.
 func (c *GodarkClient) Disconnect() error {
 	return c.disconnectInternal()
+}
+
+// Logout sends docs op logout when the socket is up, then closes the socket.
+// The socket is closed even when logout fails. A send failure or an edge
+// reject is returned. Logout on a closed client, or on the legacy wire (no
+// logout op), only closes.
+func (c *GodarkClient) Logout(ctx context.Context) error {
+	c.mu.Lock()
+	connected := c.connected
+	c.intentionalClose = true
+	c.mu.Unlock()
+	var logoutErr error
+	if connected && c.transport.UseDocsWire() {
+		reply, err := c.transport.SendCommand(ctx, map[string]any{
+			"id":   uuid.NewString(),
+			"op":   "logout",
+			"args": map[string]any{},
+		})
+		switch {
+		case err != nil:
+			logoutErr = wrapConnectionError(fmt.Errorf("logout: %w", err))
+		case reply["type"] == "error":
+			msg, _ := reply["message"].(string)
+			logoutErr = newSessionError("logout rejected: " + msg)
+		}
+	}
+	_ = c.Disconnect()
+	return logoutErr
+}
+
+// maxSessionSeqs bounds the session_seq diagnostic buffer.
+const maxSessionSeqs = 1024
+
+func (c *GodarkClient) recordSessionSeq(seq uint64) {
+	if seq == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.sessionSeqs) >= maxSessionSeqs {
+		n := copy(c.sessionSeqs, c.sessionSeqs[len(c.sessionSeqs)-maxSessionSeqs+1:])
+		c.sessionSeqs = c.sessionSeqs[:n]
+	}
+	c.sessionSeqs = append(c.sessionSeqs, seq)
+}
+
+// sessionSeqsSnapshot returns the recent encrypted-push session_seq values in
+// arrival order (at most maxSessionSeqs).
+func (c *GodarkClient) sessionSeqsSnapshot() []uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]uint64, len(c.sessionSeqs))
+	copy(out, c.sessionSeqs)
+	return out
+}
+
+// loginWithRateLimit sends login and, on 429 or 1429, waits at least
+// Retry-After before the next attempt. The wait is full jitter with that
+// floor. A place is never retried here.
+func (c *GodarkClient) loginWithRateLimit(ctx context.Context) (transport.Message, error) {
+	for loginTry := 0; ; loginTry++ {
+		auth, err := c.authenticateOnce(ctx)
+		if err != nil {
+			_ = c.disconnectInternal()
+			return nil, newAuthenticationError(err.Error())
+		}
+		if success, _ := auth["success"].(bool); success {
+			return auth, nil
+		}
+		retryAfter, limited := authRetryAfter(auth)
+		if limited && loginTry < maxLoginRateRetries {
+			sleepFor(reconnectDelay(loginTry, retryAfter))
+			if ctx.Err() != nil {
+				_ = c.disconnectInternal()
+				return nil, newAuthenticationError(ctx.Err().Error())
+			}
+			continue
+		}
+		_ = c.disconnectInternal()
+		msg, _ := auth["error"].(string)
+		if msg == "" {
+			msg = "authentication failed"
+		}
+		if limited {
+			return nil, newRateLimitError(msg, retryAfter)
+		}
+		return nil, newAuthenticationError(msg)
+	}
+}
+
+func (c *GodarkClient) authenticateOnce(ctx context.Context) (transport.Message, error) {
+	if c.apiKeyID != "" && c.privateKey != nil {
+		ts := time.Now().UnixMilli()
+		sig := rest.Sign(c.privateKey, ts, "GET", "/ws/v1", nil)
+		return c.transport.AuthenticateSigned(ctx, c.apiKeyID, ts, sig)
+	}
+	loginToken, tokenErr := c.resolveLoginToken()
+	if tokenErr != nil {
+		return nil, tokenErr
+	}
+	return c.transport.Authenticate(ctx, loginToken)
+}
+
+// authRetryAfter reports a login rate limit. Retry-After is seconds.
+// retry_after_ms is milliseconds. Codes 429 and 1429 are rate limits.
+func authRetryAfter(auth transport.Message) (time.Duration, bool) {
+	if auth == nil {
+		return 0, false
+	}
+	code := 0
+	switch v := auth["code"].(type) {
+	case int:
+		code = v
+	case int64:
+		code = int(v)
+	case float64:
+		code = int(v)
+	}
+	d, hasDelay := auth["retry_after"].(time.Duration)
+	limited := code == 429 || code == 1429
+	if !limited {
+		return 0, false
+	}
+	if !hasDelay {
+		return 0, true
+	}
+	return d, true
 }
 
 func (c *GodarkClient) disconnectInternal() error {
@@ -580,11 +790,9 @@ type PlaceOrderRequest struct {
 	// Ack returns on the sequencer fast ack; Book waits for a definitive
 	// order update and returns OrderError on REJECTED.
 	Confirmation PlaceOrderConfirmation
-	// ClientOrderID is registered with the edge after this WebSocket place
-	// succeeds. The edge arms place correlation only on the WebSocket path,
-	// so the same id on a REST place is not registered. Registration is
-	// stored only when POST /orders/_register_coid returns HTTP 200; a 400
-	// is returned with the order ack and is not cached locally.
+	// ClientOrderID is sealed inside PlaceOrderInput. The sequencer maps
+	// (account, client_order_id) to the venue order id. A second live place
+	// with the same pair returns the original order. Empty omits the field.
 	ClientOrderID string
 }
 
@@ -594,6 +802,10 @@ type PlaceOrderRequest struct {
 // and msg / reject text. Confirmation Ack returns after the fast ack; callers
 // must consume OrderUpdates themselves. The transport serializes command sends.
 func (c *GodarkClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*OrderAck, error) {
+	clientOrderID, err := placeClientOrderID(req, "")
+	if err != nil {
+		return nil, fmt.Errorf("PlaceOrder: %w", err)
+	}
 	if err := c.ensureReady(); err != nil {
 		return nil, err
 	}
@@ -639,7 +851,7 @@ func (c *GodarkClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*
 		req.MinFillSize,
 		req.ExpiryTime,
 		corrID,
-		req.Options,
+		withPlaceClientOrderID(req.Options, clientOrderID),
 		decimals,
 	)
 	if err != nil {
@@ -653,7 +865,9 @@ func (c *GodarkClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*
 	ack, err := c.sendEncryptedOrder(ctx, "place", uint64(symbolID), plaintext, corrID)
 	if err != nil {
 		c.cancelPlaceOutcomeWaiter(waiter)
-		return nil, err
+		return recoverUnknownPlace(clientOrderID, err, func(coid string) (*OrderRow, error) {
+			return c.recoveryGetOrder(coid, req.Symbol)
+		})
 	}
 	if waiter != nil {
 		update, waitErr := c.awaitPlaceOutcome(ctx, ack.OrderID, waiter)
@@ -668,36 +882,7 @@ func (c *GodarkClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*
 			return nil, MakeOrderErrorFromJSON(update.Msg, update.RejectReason)
 		}
 	}
-	if err := c.registerPlacedClientOrder(ctx, req.ClientOrderID, ack, corrID); err != nil {
-		return ack, err
-	}
 	return ack, nil
-}
-
-// registerPlacedClientOrder binds clientOrderID to the sequencer order id
-// on the edge. The correlation is the WebSocket place header (decimal u128).
-// The edge stores the mapping only for a correlation armed by that place.
-// A non-200 response is returned; nothing is treated as registered until
-// POST /orders/_register_coid succeeds.
-func (c *GodarkClient) registerPlacedClientOrder(ctx context.Context, clientOrderID string, ack *OrderAck, corrID []byte) error {
-	clientOrderID = strings.TrimSpace(clientOrderID)
-	if clientOrderID == "" {
-		return nil
-	}
-	if ack == nil || !ack.Success || ack.OrderID == "" {
-		return fmt.Errorf("client_order_id %q not registered: place did not return an order id", clientOrderID)
-	}
-	c.mu.RLock()
-	bearer := c.authToken
-	c.mu.RUnlock()
-	if bearer == "" {
-		return fmt.Errorf("placed %s; client_order_id registration failed: not connected", ack.OrderID)
-	}
-	tr := rest.New(restOriginFromEdgeURL(c.baseURL), c.httpClient)
-	if _, err := tr.RegisterClientOrderMapping(ctx, bearer, clientOrderID, ack.OrderID, decimalCorrelationID(corrID)); err != nil {
-		return fmt.Errorf("placed %s; client_order_id registration failed: %w", ack.OrderID, err)
-	}
-	return nil
 }
 
 // CancelOrder sends an encrypted cancel command and waits for its ack.
@@ -717,12 +902,173 @@ func (c *GodarkClient) CancelOrder(ctx context.Context, orderID string, symbol s
 	if err != nil {
 		return nil, fmt.Errorf("CancelOrder: invalid order_id %q: %w", orderID, err)
 	}
-	corrID := newCorrelationID()
-	plaintext, err := BuildCancelOrderRequest(oid, c.accountBytes(), uint64(symbolID), corrID)
+	return c.cancelOrderID(ctx, oid, uint64(symbolID))
+}
+
+// CancelOrderByClientID loads the private order by client id, then cancels
+// the venue order id on the row's symbol. symbol is kept for source
+// compatibility and is ignored. A terminal row (FILLED, CANCELLED, REJECTED,
+// TRIGGERED) returns OrderError ORDER_NOT_CANCELLABLE and sends no cancel.
+func (c *GodarkClient) CancelOrderByClientID(ctx context.Context, clientOrderID, symbol string) (*OrderAck, error) {
+	_ = symbol
+	row, err := c.GetOrderByClientID(ctx, clientOrderID)
 	if err != nil {
 		return nil, err
 	}
-	return c.sendEncryptedOrder(ctx, "cancel", uint64(symbolID), plaintext, corrID)
+	oid, symbolID, err := cancellableRow(row)
+	if err != nil {
+		return nil, err
+	}
+	return c.cancelOrderID(ctx, oid, symbolID)
+}
+
+func (c *GodarkClient) cancelOrderID(ctx context.Context, orderID, symbolID uint64) (*OrderAck, error) {
+	if err := c.ensureReady(); err != nil {
+		return nil, err
+	}
+	corrID := newCorrelationID()
+	plaintext, err := BuildCancelOrderRequest(orderID, c.accountBytes(), symbolID, corrID)
+	if err != nil {
+		return nil, err
+	}
+	return c.sendEncryptedOrder(ctx, "cancel", symbolID, plaintext, corrID)
+}
+
+// GetOrder decrypts a private Get Order reply for a venue order id.
+func (c *GodarkClient) GetOrder(ctx context.Context, orderID string) (*OrderRow, error) {
+	oid, err := strconv.ParseUint(strings.TrimSpace(orderID), 10, 64)
+	if err != nil || oid == 0 {
+		return nil, fmt.Errorf("GetOrder: order_id must be a non-zero decimal")
+	}
+	return c.queryOrder(ctx, oid, "", "")
+}
+
+// GetOrderByClientID decrypts Get Order with client_order_id set and order_id unset.
+// clientOrderID is trimmed and must be 1-64 chars of [A-Za-z0-9_-].
+func (c *GodarkClient) GetOrderByClientID(ctx context.Context, clientOrderID string) (*OrderRow, error) {
+	coid, err := requireClientOrderID(clientOrderID)
+	if err != nil {
+		return nil, fmt.Errorf("GetOrderByClientID: %w", err)
+	}
+	return c.queryOrder(ctx, 0, coid, "")
+}
+
+// recoveryGetOrder runs Get Order by client id after an unknown place. When
+// the socket dropped and auto-reconnect is on, it waits for the reconnect
+// first. The query uses a fresh commandTimeout budget; the place context is
+// not reused. A Get that was sent is not repeated. A second try happens only
+// when the first Get was not sent (ConnectionError.notSent or ensureReady).
+func (c *GodarkClient) recoveryGetOrder(clientOrderID, symbol string) (*OrderRow, error) {
+	ctx, cancel := recoveryContext(c.commandTimeout)
+	defer cancel()
+	if err := c.waitReadyForRecovery(ctx); err != nil {
+		return nil, err
+	}
+	for {
+		row, err := c.queryOrder(ctx, 0, clientOrderID, symbol)
+		if err == nil || !c.recoveryQueryNotSent(err) {
+			return row, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(50 * time.Millisecond):
+		}
+		if waitErr := c.waitReadyForRecovery(ctx); waitErr != nil {
+			return nil, err
+		}
+	}
+}
+
+func (c *GodarkClient) autoReconnectActive() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.disableAutoReconnect && !c.intentionalClose
+}
+
+func (c *GodarkClient) recoveryReady() bool {
+	return c.ensureReady() == nil && c.transport.IsConnected()
+}
+
+// recoveryQueryNotSent is true when Get Order failed before the frame was
+// written. A failure after send is an unknown outcome, not another Get.
+func (c *GodarkClient) recoveryQueryNotSent(err error) bool {
+	if !c.autoReconnectActive() {
+		return false
+	}
+	var ce *ConnectionError
+	if errors.As(err, &ce) {
+		return ce.notSent
+	}
+	var se *SessionError
+	return errors.As(err, &se)
+}
+
+func (c *GodarkClient) waitReadyForRecovery(ctx context.Context) error {
+	if c.recoveryReady() {
+		return nil
+	}
+	if !c.autoReconnectActive() {
+		return newConnectionError("disconnected and auto-reconnect is off")
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return newConnectionError("reconnect did not finish before the recovery deadline")
+		case <-ticker.C:
+			if c.recoveryReady() {
+				return nil
+			}
+			if !c.autoReconnectActive() {
+				return newConnectionError("client closed during place recovery")
+			}
+		}
+	}
+}
+
+func (c *GodarkClient) queryOrder(ctx context.Context, orderID uint64, clientOrderID, symbolHint string) (*OrderRow, error) {
+	if err := c.ensureReady(); err != nil {
+		return nil, err
+	}
+	symbolID, err := querySymbolID(c.symbolMap, c.defaultSymbol, symbolHint)
+	if err != nil {
+		return nil, err
+	}
+	corrID := newCorrelationID()
+	plaintext, err := BuildGetOrderRequest(c.accountBytes(), corrID, orderID, clientOrderID)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.sendEncryptedCommand(ctx, "get_order", symbolID, plaintext, corrID)
+	if err != nil {
+		return nil, classifyGetOrderErr(err)
+	}
+	return c.parseGetOrderResponse(resp)
+}
+
+func (c *GodarkClient) parseGetOrderResponse(msg transport.Message) (*OrderRow, error) {
+	if t, _ := msg["type"].(string); t == "error" || t == "ack" {
+		_, err := c.parseOrderResponse(msg)
+		if err != nil {
+			return nil, classifyGetOrderErr(err)
+		}
+		return nil, newOrderError("expected get_order reply", "")
+	}
+	pt, err := c.decryptCommandPlaintext(msg, "get_order")
+	if err != nil {
+		return nil, classifyGetOrderErr(err)
+	}
+	mt, _ := msg["message_type"].(string)
+	if mt == "" {
+		mt = "get_order"
+	}
+	row, err := ParsePrivateGetOrder(mt, pt)
+	if err != nil {
+		return nil, classifyGetOrderErr(err)
+	}
+	return row, nil
 }
 
 // ModifyOrder sends an encrypted modify command and waits for its ack.
@@ -984,10 +1330,10 @@ func (c *GodarkClient) BalanceUpdates() <-chan *BalanceUpdate { return c.balance
 // MarginAlerts emits margin-tier transitions.
 func (c *GodarkClient) MarginAlerts() <-chan *MarginAlert { return c.marginAlertQueue }
 
-// AccountMargins emits encrypted account_margin_update pushes.
-// This is the same buffer OnAccountMargin delivers. Drain it, or the capped
+// AccountSummaries emits account summary pushes.
+// This is the same buffer OnAccountSummary delivers. Drain it, or the capped
 // channel drops the oldest unread update once it is full.
-func (c *GodarkClient) AccountMargins() <-chan *AccountMarginUpdate { return c.accountMarginQueue }
+func (c *GodarkClient) AccountSummaries() <-chan *AccountSummaryUpdate { return c.accountSummaryQueue }
 
 // FundingRateUpdates emits per-symbol funding-rate ticks.
 func (c *GodarkClient) FundingRateUpdates() <-chan *FundingRateUpdate {
@@ -1045,18 +1391,18 @@ func (c *GodarkClient) OnBalanceUpdate(cb func(*BalanceUpdate)) {
 }
 
 // OnMarginAlert registers a callback for margin-tier transitions.
-// The current edge does not emit margin_alert. Account margin arrives as
-// account_margin_update; use OnAccountMargin.
+// The current edge does not emit margin_alert. Account totals arrive as
+// account_summary_update; use OnAccountSummary.
 func (c *GodarkClient) OnMarginAlert(cb func(*MarginAlert)) {
 	c.cbMu.Lock()
 	c.marginCallbacks = append(c.marginCallbacks, cb)
 	c.cbMu.Unlock()
 }
 
-// OnAccountMargin registers a callback for encrypted account_margin_update pushes.
-func (c *GodarkClient) OnAccountMargin(cb func(*AccountMarginUpdate)) {
+// OnAccountSummary registers a callback for account summary pushes.
+func (c *GodarkClient) OnAccountSummary(cb func(*AccountSummaryUpdate)) {
 	c.cbMu.Lock()
-	c.accountMarginCallbacks = append(c.accountMarginCallbacks, cb)
+	c.accountSummaryCallbacks = append(c.accountSummaryCallbacks, cb)
 	c.cbMu.Unlock()
 }
 
@@ -1169,9 +1515,13 @@ func (c *GodarkClient) handleSessionEstablished(msg transport.Message) {
 }
 
 func (c *GodarkClient) handleRekeyRequired(msg transport.Message) {
-	// HPKE rekey re-runs the complete binary setup. Failures surface via OnError.
+	_ = msg
+	// Drop the session before failing waiters so recovery does not Get on
+	// the old keys. The place was already written, so the outcome is unknown
+	// and recovery sends one Get after setup finishes.
+	c.session.Reset()
+	c.transport.FailInFlightCommands()
 	go func() {
-		c.session.Reset()
 		if err := c.setupHpkeSession(context.Background()); err != nil {
 			c.emitError(err)
 		}
@@ -1224,6 +1574,7 @@ func (c *GodarkClient) reconnectLoop() {
 	}()
 
 	attempt := 0
+	nextMin := time.Duration(0)
 	for {
 		c.mu.RLock()
 		intentional := c.intentionalClose
@@ -1233,8 +1584,10 @@ func (c *GodarkClient) reconnectLoop() {
 			return
 		}
 
-		if delay := currentReconnectBackoff(attempt); delay > 0 {
-			time.Sleep(delay)
+		delay := reconnectDelay(attempt, nextMin)
+		nextMin = 0
+		if delay > 0 {
+			sleepFor(delay)
 		}
 		attempt++
 
@@ -1242,6 +1595,10 @@ func (c *GodarkClient) reconnectLoop() {
 		err := c.connectSession(ctx)
 		cancel()
 		if err != nil {
+			var rl *RateLimitError
+			if errors.As(err, &rl) && rl.RetryAfter > nextMin {
+				nextMin = rl.RetryAfter
+			}
 			continue
 		}
 
@@ -1315,6 +1672,7 @@ func (c *GodarkClient) sendEncryptedCommandEx(ctx context.Context, requestType s
 		return nil, newSessionError("encrypted command requires non-zero correlation_id")
 	}
 
+	prepared := false
 	resp, err := c.transport.SendBinaryCommand(ctx, corrKey, func() ([]byte, error) {
 		nonceCounter := c.session.NextNonce()
 		aad, err := BuildOrderHeaderAADWithConn(c.accountBytes(), symbolID, requestType, nonceCounter, bodyLength, correlationID, c.connectionID())
@@ -1339,17 +1697,23 @@ func (c *GodarkClient) sendEncryptedCommandEx(ctx context.Context, requestType s
 			ConnId:        c.connectionID(),
 		}
 		req := wire.EncryptedOrderRequest(header, ciphertext)
-		return wire.EncodeEncryptedOrder(req)
+		frame, err := wire.EncodeEncryptedOrder(req)
+		prepared = err == nil
+		return frame, err
 	})
 	if err != nil {
-		var to *TimeoutError
-		if errors.As(err, &to) {
+		switch {
+		case !prepared:
+			// Local build / encrypt failure: nothing was sent.
+			return nil, err
+		case errors.Is(err, transport.ErrNotConnected):
+			return nil, newNotSentError(err.Error())
+		case errors.Is(err, transport.ErrCommandTimeout):
+			return nil, newTimeoutError(err.Error())
+		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 			return nil, err
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
-		}
-		return nil, newConnectionError(err.Error())
+		return nil, wrapConnectionError(err)
 	}
 	return resp, nil
 }
@@ -1362,7 +1726,7 @@ func (c *GodarkClient) parseOrderResponse(msg transport.Message) (*OrderAck, err
 		ec, _ := msg["error_code"].(string)
 		return nil, MakeOrderErrorFromJSON(errMsg, ec)
 	case "ack":
-		if v, _ := msg["success"].(bool); !v {
+		if v, _ := msg["success"].(bool); !v || ackHasErrorCode(msg["error_code"]) {
 			rejectText := stringValue(msg["reject_text"])
 			rawCode := msg["error_code"]
 			if num := coerceNumericErrorCode(rawCode); num != nil {
@@ -1541,7 +1905,10 @@ func (c *GodarkClient) MassQuote(ctx context.Context, symbol string, legs []Mass
 		return nil, err
 	}
 	if !ok {
-		return nil, newOrderError("expected mass_quote_ack inside encrypted push", "")
+		return nil, unexpectedBatchReply(pt, "expected mass_quote_ack inside encrypted push")
+	}
+	if err := requestRejectErr(ack.ErrorCode, ack.RejectText); err != nil {
+		return nil, err
 	}
 	return ack, nil
 }
@@ -1603,7 +1970,10 @@ func (c *GodarkClient) BatchCancel(ctx context.Context, symbol string, orderIDs 
 		return nil, err
 	}
 	if !ok {
-		return nil, newOrderError("expected batch_cancel_ack inside encrypted push", "")
+		return nil, unexpectedBatchReply(pt, "expected batch_cancel_ack inside encrypted push")
+	}
+	if err := requestRejectErr(ack.ErrorCode, ack.RejectText); err != nil {
+		return nil, err
 	}
 	return ack, nil
 }
@@ -1644,20 +2014,25 @@ func (c *GodarkClient) BatchModify(ctx context.Context, symbol string, legs []Ba
 		return nil, err
 	}
 	if !ok {
-		na, isAck, err := ParseNodeResponseAck(pt)
-		if err != nil {
-			return nil, err
-		}
-		if isAck && !na.Success {
-			code := ""
-			if na.ErrorCode != nil {
-				code = strconv.FormatUint(uint64(*na.ErrorCode), 10)
-			}
-			return nil, newOrderError(na.RejectText, code)
-		}
-		return nil, newOrderError("expected batch_modify_ack inside encrypted push", "")
+		return nil, unexpectedBatchReply(pt, "expected batch_modify_ack inside encrypted push")
+	}
+	if err := requestRejectErr(ack.ErrorCode, ack.RejectText); err != nil {
+		return nil, err
 	}
 	return ack, nil
+}
+
+// unexpectedBatchReply handles a batch reply body that is not the expected
+// batch ack. A failed plain ack is the venue's whole-request reject.
+func unexpectedBatchReply(pt []byte, unexpected string) error {
+	na, isAck, err := ParseNodeResponseAck(pt)
+	if err != nil {
+		return err
+	}
+	if isAck && !na.Success {
+		return nodeAckRejectErr(na)
+	}
+	return newOrderError(unexpected, "")
 }
 
 func (c *GodarkClient) parseCountAckResponse(msg transport.Message, messageType string) (*CountAck, error) {
@@ -1683,7 +2058,7 @@ func (c *GodarkClient) parseCountAckResponse(msg transport.Message, messageType 
 		}
 		return nil, newOrderError(fmt.Sprintf("expected %s inside encrypted push", messageType), "")
 	}
-	if ack.ErrorCode != nil {
+	if nonZeroCode(ack.ErrorCode) {
 		code := int32(*ack.ErrorCode)
 		return nil, MakeOrderErrorFromCode(&code, ack.RejectText)
 	}
@@ -1713,7 +2088,7 @@ func (c *GodarkClient) parseTpslAckResponse(msg transport.Message) (*TpslAck, er
 		}
 		return nil, newOrderError("expected tpsl_ack inside encrypted push", "")
 	}
-	if ack.ErrorCode != nil {
+	if nonZeroCode(ack.ErrorCode) {
 		code := int32(*ack.ErrorCode)
 		return nil, MakeOrderErrorFromCode(&code, ack.RejectText)
 	}
@@ -1727,6 +2102,12 @@ func (c *GodarkClient) handleEncryptedPush(msg transport.Message) {
 func (c *GodarkClient) handlePublicMessage(msg transport.Message) {
 	for _, u := range ParseFundingRateSnapshotJSON(msg) {
 		c.dispatchFundingRateUpdate(u)
+	}
+	if bal, summary, ok := ParseCleartextAccountUpdate(msg); ok {
+		bal.Account = c.Account()
+		summary.OwnerAccount = bal.Account
+		c.dispatchBalance(bal)
+		c.dispatchAccountSummary(summary)
 	}
 }
 
@@ -1744,6 +2125,7 @@ func (c *GodarkClient) dispatchFundingRateUpdate(u *FundingRateUpdate) {
 }
 
 func (c *GodarkClient) dispatchEncryptedPush(msg transport.Message) {
+	c.recordSessionSeq(coerceUint64(msg["session_seq"]))
 	ctB64, _ := msg["encrypted_body"].(string)
 	ct, err := base64.StdEncoding.DecodeString(ctB64)
 	if err != nil {
@@ -1755,7 +2137,7 @@ func (c *GodarkClient) dispatchEncryptedPush(msg transport.Message) {
 	messageType, _ := msg["message_type"].(string)
 
 	switch messageType {
-	case "ack", "mass_quote_ack", "batch_cancel_ack", "batch_modify_ack", "cancel_all_ack", "close_all_ack", "reverse_ack", "tpsl_ack":
+	case "ack", "get_order", "mass_quote_ack", "batch_cancel_ack", "batch_modify_ack", "cancel_all_ack", "close_all_ack", "reverse_ack", "tpsl_ack":
 		aad, err := BuildResponseHeaderAADWithConn(
 			c.accountBytes(), messageType, uint32(len(ct)), nonce, fencingEpoch,
 			correlationIDFromWire(msg["correlation_id"]), coerceUint64(msg["session_seq"]), c.messageConnID(msg),
@@ -1820,7 +2202,8 @@ func isTerminalPlaceUpdate(update *OrderUpdate) bool {
 	}
 	return update.Status == OrderStatusRejected ||
 		update.Status == OrderStatusFilled ||
-		update.Status == OrderStatusCancelled
+		update.Status == OrderStatusCancelled ||
+		update.Status == OrderStatusTriggered
 }
 
 func (c *GodarkClient) registerPlaceOutcomeWaiter() *placeOutcomeWaiter {
@@ -1944,21 +2327,15 @@ func (c *GodarkClient) dispatchSequencerPush(parsed SequencerPush) {
 			safeCallSnap(cb, v)
 		}
 		c.emitPositionRowsAsUpdates(v)
-	case *AccountMarginUpdate:
-		nonBlockingSend(c.accountMarginQueue, v)
-		for _, cb := range c.accountMarginCallbacks {
-			safeCallAccountMargin(cb, v)
-		}
+	case *AccountSummaryUpdate:
+		c.dispatchAccountSummaryLocked(v)
 	case *SystemHealthUpdate:
 		nonBlockingSend(c.systemHealthQueue, v)
 		for _, cb := range c.healthCallbacks {
 			safeCallHealth(cb, v)
 		}
 	case *BalanceUpdate:
-		nonBlockingSend(c.balanceQueue, v)
-		for _, cb := range c.balanceCallbacks {
-			safeCallBalance(cb, v)
-		}
+		c.dispatchBalanceLocked(v)
 	case *MarginAlert:
 		nonBlockingSend(c.marginAlertQueue, v)
 		for _, cb := range c.marginCallbacks {
@@ -2000,10 +2377,10 @@ func (c *GodarkClient) ensureReady() error {
 	account := c.account
 	c.mu.RUnlock()
 	if !connected {
-		return newConnectionError("not connected")
+		return newNotSentError("not connected")
 	}
 	if account == "" {
-		return newConnectionError("not authenticated")
+		return newNotSentError("not authenticated")
 	}
 	if !c.session.IsEstablished() {
 		return newSessionError("HPKE session not established")
@@ -2049,50 +2426,71 @@ func (c *GodarkClient) resolveSymbol(symbol string) (int64, error) {
 	return id, nil
 }
 
-func resolvePassphrase(explicit string) (string, error) {
-	if v := strings.TrimSpace(explicit); v != "" {
-		return v, nil
-	}
-	for _, key := range []string{"GODARK_PASSPHRASE", "GDX_PASSPHRASE"} {
-		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-			return v, nil
+// resolvePrivateKey returns PEM text from explicit (PEM or file path), else
+// GODARK_/GDX_PRIVATE_KEY (PEM or path), else GODARK_/GDX_PRIVATE_KEY_PATH.
+func resolvePrivateKey(explicit string) (string, error) {
+	raw := strings.TrimSpace(explicit)
+	for _, key := range []string{"GODARK_PRIVATE_KEY", "GDX_PRIVATE_KEY", "GODARK_PRIVATE_KEY_PATH", "GDX_PRIVATE_KEY_PATH"} {
+		if raw != "" {
+			break
 		}
+		raw = strings.TrimSpace(os.Getenv(key))
 	}
-	return "", errors.New("passphrase is required when using APIKeyID and APISecret")
+	if raw == "" {
+		return "", errors.New("private key is required when using APIKeyID (set PrivateKey, GDX_PRIVATE_KEY, or GDX_PRIVATE_KEY_PATH)")
+	}
+	// .env files often store the PEM on one line with literal \n escapes.
+	if strings.Contains(raw, "BEGIN") && !strings.Contains(raw, "\n") {
+		raw = strings.ReplaceAll(raw, `\n`, "\n")
+	}
+	if strings.Contains(raw, "BEGIN") {
+		return raw, nil
+	}
+	if _, statErr := os.Stat(raw); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "", fmt.Errorf("private key is not PKCS#8 PEM text and is not a readable file (code ENOENT, length %d)", len(raw))
+		}
+		return "", fmt.Errorf("read private key failed (length %d)", len(raw))
+	}
+	b, err := os.ReadFile(raw)
+	if err != nil {
+		return "", fmt.Errorf("read private key: %w", err)
+	}
+	pemText := strings.TrimSpace(string(b))
+	if pemText == "" {
+		return "", errors.New("private key file is empty")
+	}
+	return pemText, nil
 }
 
 type authCredentials struct {
 	legacyToken string
 	apiKeyID    string
-	apiSecret   string
-	passphrase  string
+	privateKey  ed25519.PrivateKey
 }
 
 func resolveAuthCredentials(cfg ClientConfig) (authCredentials, error) {
-	if cfg.APIKeyID != "" || cfg.APISecret != "" {
-		if cfg.APIKeyID == "" || cfg.APISecret == "" {
-			return authCredentials{}, errors.New("APIKeyID and APISecret must be provided together")
+	if cfg.APIKeyID != "" || strings.TrimSpace(cfg.PrivateKey) != "" {
+		if cfg.APIKeyID == "" {
+			return authCredentials{}, errors.New("APIKeyID and PrivateKey must be provided together")
 		}
 		if cfg.APIKey != "" {
-			return authCredentials{}, errors.New("use either APIKey or (APIKeyID + APISecret), not both")
+			return authCredentials{}, errors.New("use either APIKey or (APIKeyID + PrivateKey), not both")
 		}
-		passphrase, err := resolvePassphrase(cfg.Passphrase)
+		pemText, err := resolvePrivateKey(cfg.PrivateKey)
 		if err != nil {
 			return authCredentials{}, err
 		}
-		return authCredentials{
-			apiKeyID:   cfg.APIKeyID,
-			apiSecret:  cfg.APISecret,
-			passphrase: passphrase,
-		}, nil
+		key, err := rest.ParsePKCS8PrivateKey(pemText)
+		if err != nil {
+			return authCredentials{}, err
+		}
+		return authCredentials{apiKeyID: cfg.APIKeyID, privateKey: key}, nil
 	}
 	if cfg.APIKey != "" {
-		if strings.TrimSpace(cfg.Passphrase) != "" {
-			return authCredentials{}, errors.New("Passphrase must not be set when using legacy APIKey")
-		}
 		return authCredentials{legacyToken: cfg.APIKey}, nil
 	}
-	return authCredentials{}, errors.New("provide APIKey or both APIKeyID + APISecret")
+	return authCredentials{}, errors.New("provide APIKey or both APIKeyID + PrivateKey")
 }
 
 // resolveAuthToken is retained for tests that assert legacy token joining is gone.
@@ -2104,42 +2502,18 @@ func resolveAuthToken(cfg ClientConfig) (string, error) {
 	if creds.legacyToken != "" {
 		return creds.legacyToken, nil
 	}
-	// Key-triple clients mint a JWT at Connect; constructor must not embed the secret.
+	// Key-pair clients sign each login; there is no static token.
 	return "", nil
 }
 
-func (c *GodarkClient) resolveLoginToken(ctx context.Context) (string, error) {
+func (c *GodarkClient) resolveLoginToken() (string, error) {
 	if c.apiKeyID != "" {
-		token, err := c.mintAccessToken(ctx)
-		if err != nil {
-			return "", err
-		}
-		c.mu.Lock()
-		c.authToken = token
-		c.mu.Unlock()
-		return token, nil
+		return "", errors.New("API key WebSocket login signs GET /ws/v1; a private key is required")
 	}
 	if c.authToken == "" {
 		return "", errors.New("missing login token")
 	}
 	return c.authToken, nil
-}
-
-func (c *GodarkClient) mintAccessToken(ctx context.Context) (string, error) {
-	restURL := restOriginFromEdgeURL(c.baseURL)
-	tr := rest.New(restURL, c.httpClient)
-	authData, err := tr.AuthTokenClientCredentials(ctx, c.apiKeyID, c.apiSecret, c.passphrase)
-	if err != nil {
-		return "", err
-	}
-	bearer, _ := authData["access_token"].(string)
-	if bearer == "" {
-		bearer, _ = authData["token"].(string)
-	}
-	if bearer == "" {
-		return "", errors.New("auth/token missing access_token/token")
-	}
-	return bearer, nil
 }
 
 func (c *GodarkClient) refreshInstruments(ctx context.Context) error {
@@ -2463,7 +2837,33 @@ func (c *GodarkClient) emitPositionRowsAsUpdates(snapshot *PositionsSnapshot) {
 	}
 }
 
-func safeCallAccountMargin(cb func(*AccountMarginUpdate), v *AccountMarginUpdate) {
+func (c *GodarkClient) dispatchBalance(v *BalanceUpdate) {
+	c.cbMu.RLock()
+	defer c.cbMu.RUnlock()
+	c.dispatchBalanceLocked(v)
+}
+
+func (c *GodarkClient) dispatchBalanceLocked(v *BalanceUpdate) {
+	nonBlockingSend(c.balanceQueue, v)
+	for _, cb := range c.balanceCallbacks {
+		safeCallBalance(cb, v)
+	}
+}
+
+func (c *GodarkClient) dispatchAccountSummary(v *AccountSummaryUpdate) {
+	c.cbMu.RLock()
+	defer c.cbMu.RUnlock()
+	c.dispatchAccountSummaryLocked(v)
+}
+
+func (c *GodarkClient) dispatchAccountSummaryLocked(v *AccountSummaryUpdate) {
+	nonBlockingSend(c.accountSummaryQueue, v)
+	for _, cb := range c.accountSummaryCallbacks {
+		safeCallAccountSummary(cb, v)
+	}
+}
+
+func safeCallAccountSummary(cb func(*AccountSummaryUpdate), v *AccountSummaryUpdate) {
 	defer func() { _ = recover() }()
 	cb(v)
 }

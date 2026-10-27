@@ -206,6 +206,8 @@ type MarketDataClient struct {
 
 	conn   *websocket.Conn
 	connMu sync.Mutex
+	// writeMu serializes frame writes, including pong replies to edge pings.
+	writeMu sync.Mutex
 
 	// per-key callbacks, keyed by "<channel>:<symbol>" (empty symbol for public).
 	cbMu      sync.RWMutex
@@ -530,7 +532,7 @@ func (m *MarketDataClient) sendPublicSubscribe(ctx context.Context, channel stri
 	if err != nil {
 		return err
 	}
-	if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+	if err := m.writeText(ctx, conn, b); err != nil {
 		m.handleWriteError(ctx, conn, err)
 		return err
 	}
@@ -564,7 +566,7 @@ func (m *MarketDataClient) sendSubscribeFrame(ctx context.Context, channel, symb
 	if err != nil {
 		return err
 	}
-	if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+	if err := m.writeText(ctx, conn, b); err != nil {
 		m.handleWriteError(ctx, conn, err)
 		return err
 	}
@@ -591,7 +593,7 @@ func (m *MarketDataClient) sendUnsubscribeFrame(ctx context.Context, channel, sy
 	if err != nil {
 		return err
 	}
-	if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+	if err := m.writeText(ctx, conn, b); err != nil {
 		m.handleWriteError(ctx, conn, err)
 		return err
 	}
@@ -614,7 +616,7 @@ func (m *MarketDataClient) sendAction(ctx context.Context, action, channel, symb
 	if err != nil {
 		return err
 	}
-	if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+	if err := m.writeText(ctx, conn, b); err != nil {
 		m.handleWriteError(ctx, conn, err)
 		return err
 	}
@@ -648,7 +650,30 @@ func (m *MarketDataClient) recvLoop() {
 		if err := json.Unmarshal(raw, &obj); err != nil {
 			continue
 		}
+		if op, _ := obj["op"].(string); op == "ping" {
+			m.replyPong(conn, obj["id"])
+			continue
+		}
 		m.dispatch(obj)
+	}
+}
+
+func (m *MarketDataClient) writeText(ctx context.Context, conn *websocket.Conn, b []byte) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	return conn.Write(ctx, websocket.MessageText, b)
+}
+
+// replyPong answers an edge `{"id":..,"op":"ping"}` with `{"op":"pong","id":..}`.
+func (m *MarketDataClient) replyPong(conn *websocket.Conn, id any) {
+	b, err := json.Marshal(map[string]any{"op": "pong", "id": id})
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(m.loopCtx, 5*time.Second)
+	defer cancel()
+	if err := m.writeText(ctx, conn, b); err != nil && m.loopCtx.Err() == nil {
+		m.closeForWriteFailure(conn)
 	}
 }
 
@@ -751,7 +776,7 @@ func (m *MarketDataClient) heartbeatLoop() {
 			}
 			b, _ := json.Marshal(payload)
 			pingCtx, cancel := context.WithTimeout(m.loopCtx, 5*time.Second)
-			err := conn.Write(pingCtx, websocket.MessageText, b)
+			err := m.writeText(pingCtx, conn, b)
 			cancel()
 			if err != nil {
 				// Same as stale path: wake recv so supervisor reconnects (#56).
@@ -859,7 +884,7 @@ func (m *MarketDataClient) reconnectLoop() {
 		}
 
 		if delay := currentReconnectBackoff(attempt); delay > 0 {
-			time.Sleep(delay)
+			sleepFor(delay)
 		}
 		attempt++
 

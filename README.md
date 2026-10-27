@@ -45,17 +45,29 @@ gdx-go-sdk-examples/
 Copy `.env.example` to `.env`. Set values in `.env` or the process environment.
 This file lists names only.
 
-Hosted key-pair auth: `GODARK_API_KEY_ID`, `GODARK_API_SECRET`,
-`GODARK_PASSPHRASE`. Optional: `GODARK_ACCOUNT` (fallback when auth omits the
-Solana account), `GODARK_EDGE_URL`, `GODARK_REST_URL`,
-`GDX_HPKE_STATIC_PUBLIC_KEY` (required on localnet; baked in for testnet and
-devnet).
+Hosted key-pair auth: `GODARK_API_KEY_ID` and `GODARK_PRIVATE_KEY` (Ed25519
+PKCS#8 PEM text or file path; or `GODARK_PRIVATE_KEY_PATH`). There is no API
+secret and no passphrase. WebSocket login signs `GET /ws/v1` and returns the
+account. Protected REST Ed25519-signs every request
+(`API-Key`, `API-Timestamp`, and `API-Signature`) and does not
+call `/api/v1/auth/token`. REST requires `GODARK_ACCOUNT` because the edge
+does not return a JWT. Localnet account:
+`4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`. Also `GODARK_EDGE_URL`,
+`GODARK_REST_URL`, and `GDX_HPKE_STATIC_PUBLIC_KEY` (required on localnet;
+baked in for testnet and devnet).
 
 ## Localnet (`gdx up`)
 
-Set `GODARK_EDGE_URL`, `GODARK_REST_URL`, `GODARK_API_KEY`, and
-`GDX_HPKE_STATIC_PUBLIC_KEY` in `.env`. See the commented localnet block in
-`.env.example`. Do not commit filled-in credentials.
+Set `GODARK_EDGE_URL`, `GODARK_REST_URL`, `GODARK_ACCOUNT`
+(`4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM` on localnet), the API key id
+and private key (for example the `key_id` and `private_key` from
+`/internal/dev/api-keys`), and `GDX_HPKE_STATIC_PUBLIC_KEY`. Legacy
+`GODARK_API_KEY` is only a WebSocket login token. See the commented localnet
+block in `.env.example`. Do not commit filled-in credentials.
+
+The trading examples price BTC orders from the live mark, rounded to the
+`tick_size` that `GET /api/v1/instruments` returns (localnet BTC 0.5), with
+size `0.001` (a multiple of the BTC lot size).
 
 ## Local development
 
@@ -64,7 +76,7 @@ go build ./examples/...                  # compile every example binary
 go vet ./...                             # static checks
 go run ./examples/quickstart             # run quickstart against testnet
 go run ./examples/full_trader_example    # run full trader against testnet
-go run ./examples/rest_client_example   # REST auth + account/public MD reads
+go run ./examples/rest_client_example   # signed REST reads + public market data
 ```
 
 `quickstart` subscribes to `orders` before placing so default **book** confirmation
@@ -72,8 +84,7 @@ receives the private OPEN update (then cancel). Do not skip that subscribe when
 copying the pattern into your own scripts.
 
 Participant path (also in `bundle/README.md`): install Go, set the env names
-above, REST `Connect` (`POST /api/v1/auth/token`), WebSocket `Connect` (login
-uses that `access_token`), `Subscribe` to `orders` and `positions`, place with
+above, WebSocket `Connect` (signed API-key login), `Subscribe` to `orders` and `positions`, place with
 string `Price` / `Quantity`, read positions (`GetPositions` or
 `PositionsSnapshots`), then `CancelOrder`.
 
@@ -81,10 +92,7 @@ string `Price` / `Quantity`, read positions (`GetPositions` or
 `funding_rate`. Unknown channels, including `trades`, error on the subscribe
 waiter. There is no trades channel on `/ws/v1`.
 
-`ClientOrderID` is registered only after a successful WebSocket place, and
-only when `POST /orders/_register_coid` returns HTTP 200. REST place does not
-register it. `SlippageBps` is only for `MARKET` and `STOP_MARKET`. `PEG` is
-incompatible with post-only.
+A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. If the place outcome is unknown, query Get Order by that client id before retrying, then cancel the returned venue order id. Disconnect does not cancel resting orders. `SlippageBps` is only for `MARKET` and `STOP_MARKET`. `PEG` is incompatible with post-only.
 
 The `replace github.com/gq-godark/gdx-go-sdk => ./sdk` directive in
 `go.mod` resolves the SDK from the vendored copy, so `go build` never has
@@ -137,8 +145,12 @@ The GitHub App (`godark-ci`) used for cross-repo access only requires
     alongside that send path.
   - `GodarkRestClient` supports one-shot HPKE place / modify / cancel,
     mass-quote, batch cancel / modify, leverage updates, encrypted open-order /
-    position / account snapshots, authenticated order / profile / balance /
-    leverage reads, and public funding / open-interest / volume reads. REST
+    position / account snapshots, authenticated order reads,
+    and public funding / open-interest / volume / time / instrument reads.
+    The current core requires a browser session for `/auth/me` and does not
+    expose `/shielded-pool/balances/{owner}`; those two routes are not
+    demonstrated as API-key SDK contracts. The current edge also returns 405
+    for `GET /leverage`; use the encrypted `UpdateLeverage` command. REST
     does not provide private push streams, subscription replay, automatic
     reconnect, or a persistent HPKE session; use `GodarkClient` when those
     WebSocket capabilities are required.

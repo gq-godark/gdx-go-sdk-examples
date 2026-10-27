@@ -1,5 +1,10 @@
 package godark
 
+import (
+	"errors"
+	"time"
+)
+
 // Error hierarchy mirrors python / rust / js. All concrete error types embed
 // baseError so callers can type-assert via errors.As with a specific subtype:
 //
@@ -67,10 +72,36 @@ func newOrderError(msg, errorCode string, userMessage ...string) *OrderError {
 }
 
 // ConnectionError is returned on WebSocket transport-level failures.
-type ConnectionError struct{ baseError }
+type ConnectionError struct {
+	baseError
+	// notSent is true when the command never reached the socket.
+	notSent bool
+	cause   error
+}
 
 func newConnectionError(msg string) *ConnectionError {
-	return &ConnectionError{baseError{Kind: "ConnectionError", Message: msg}}
+	return &ConnectionError{baseError: baseError{Kind: "ConnectionError", Message: msg}}
+}
+
+// newNotSentError is a connection failure before the command was written.
+// A place that fails this way is definitive: nothing reached the venue.
+func newNotSentError(msg string) *ConnectionError {
+	e := newConnectionError(msg)
+	e.notSent = true
+	return e
+}
+
+func wrapConnectionError(cause error) *ConnectionError {
+	e := newConnectionError(cause.Error())
+	e.cause = cause
+	return e
+}
+
+func (e *ConnectionError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
 }
 
 // EncryptionError is returned when AES-GCM encryption or decryption fails.
@@ -86,4 +117,64 @@ type TimeoutError struct{ baseError }
 
 func newTimeoutError(msg string) *TimeoutError {
 	return &TimeoutError{baseError{Kind: "TimeoutError", Message: msg}}
+}
+
+// OrderNotFoundError is the single not-found result for an unknown order and
+// for an order owned by another account. Those cases are not distinguished.
+// After an unknown place outcome, this error means the client id is absent
+// and PlaceOrder may be retried with the same id.
+type OrderNotFoundError struct{ baseError }
+
+func newOrderNotFoundError() *OrderNotFoundError {
+	return &OrderNotFoundError{baseError{
+		Kind:    "OrderNotFoundError",
+		Message: "order not found",
+	}}
+}
+
+// UnknownOutcomeError means a place did not receive a definitive ack and a
+// follow-up Get Order failed. The place is not retried.
+type UnknownOutcomeError struct {
+	baseError
+	Query error
+}
+
+func newUnknownOutcomeError(clientOrderID string, query error) *UnknownOutcomeError {
+	msg := "place outcome unknown for client_order_id " + clientOrderID + "; Get Order failed"
+	if query != nil {
+		msg += ": " + query.Error()
+	}
+	return &UnknownOutcomeError{
+		baseError: baseError{Kind: "UnknownOutcomeError", Message: msg},
+		Query:     query,
+	}
+}
+
+func (e *UnknownOutcomeError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Query
+}
+
+// RateLimitError is a login or reconnect rate limit. RetryAfter is the
+// minimum wait before the next login or reconnect. Place is not retried.
+type RateLimitError struct {
+	baseError
+	RetryAfter time.Duration
+}
+
+func newRateLimitError(msg string, retryAfter time.Duration) *RateLimitError {
+	return &RateLimitError{
+		baseError:  baseError{Kind: "RateLimitError", Message: msg},
+		RetryAfter: retryAfter,
+	}
+}
+
+// PlaceMayRetry reports whether a failed place confirmed that the client
+// order id is absent, so the caller may PlaceOrder again with the same id.
+// UnknownOutcomeError is not retryable.
+func PlaceMayRetry(err error) bool {
+	var nf *OrderNotFoundError
+	return errors.As(err, &nf)
 }

@@ -8,9 +8,13 @@
 //
 // Environment:
 //
-//	GODARK_API_KEY_ID, GODARK_API_SECRET, GODARK_PASSPHRASE
-//	(GDX_API_KEY_ID, GDX_API_SECRET, GDX_PASSPHRASE are accepted too)
+//	GODARK_API_KEY_ID, GODARK_PRIVATE_KEY (PEM or path; or
+//	GODARK_PRIVATE_KEY_PATH), GODARK_ACCOUNT (GDX_* aliases are accepted
+//	too). Localnet account: 4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM
 //	GODARK_REST_URL / GDX_REST_URL, or GODARK_EDGE_URL / GDX_EDGE_URL
+//
+// Protected REST is Ed25519-signed per request. Connect does not call
+// /api/v1/auth/token. Public funding / open-interest / volume GETs are unsigned.
 package main
 
 import (
@@ -27,16 +31,16 @@ func main() {
 	envloader.LoadDotenv()
 
 	apiKeyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
-	apiSecret := envloader.First("GODARK_API_SECRET", "GDX_API_SECRET")
-	passphrase := envloader.First("GODARK_PASSPHRASE", "GDX_PASSPHRASE")
-	if apiKeyID == "" || apiSecret == "" || passphrase == "" {
-		log.Fatal("Set GODARK_API_KEY_ID, GODARK_API_SECRET and GODARK_PASSPHRASE in .env or your environment")
+	privateKey := envloader.PrivateKey()
+	account := envloader.First("GODARK_ACCOUNT", "GDX_ACCOUNT")
+	if apiKeyID == "" || privateKey == "" || account == "" {
+		log.Fatal("Set GODARK_API_KEY_ID, GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH), and GODARK_ACCOUNT (localnet: " + godark.LocalnetAccount + ")")
 	}
 
 	cfg := godark.RestClientConfig{
 		APIKeyID:   apiKeyID,
-		APISecret:  apiSecret,
-		Passphrase: passphrase,
+		PrivateKey: privateKey,
+		Account:    account,
 		BaseURL: envloader.HTTPOrigin(envloader.First(
 			"GODARK_REST_URL", "GDX_REST_URL", "GODARK_EDGE_URL", "GDX_EDGE_URL",
 		)),
@@ -61,12 +65,29 @@ func main() {
 	if err != nil {
 		log.Fatalf("GetVolume: %v", err)
 	}
+	serverTime, err := client.GetTime(ctx)
+	if err != nil {
+		log.Fatalf("GetTime: %v", err)
+	}
+	instruments, err := client.GetInstruments(ctx)
+	if err != nil {
+		log.Fatalf("GetInstruments: %v", err)
+	}
+	rateLimits, err := client.GetRateLimits(ctx)
+	if err != nil {
+		log.Fatalf("GetRateLimits: %v", err)
+	}
 	fmt.Printf("funding_rates: %d symbols (first=%v)\n", len(rates), firstOrNil(rates))
 	fmt.Printf("open_interest: %d symbols (first=%v)\n", len(oi), firstOrNil(oi))
 	syms, _ := vol["symbols"].([]any)
 	fmt.Printf("volume: total_24h=%v symbols=%d\n", vol["total_volume_24h"], len(syms))
+	fmt.Printf("time: %v\n", serverTime["server_time"])
+	instrumentRows, _ := instruments["instruments"].([]any)
+	fmt.Printf("instruments: %d\n", len(instrumentRows))
+	fmt.Printf("rate_limits: schema_version=%v default_vip_tier=%v\n",
+		rateLimits["schema_version"], rateLimits["default_vip_tier"])
 
-	fmt.Println("connecting (REST auth/token)...")
+	fmt.Println("connecting (Ed25519-signed REST; account from GODARK_ACCOUNT)...")
 	if err := client.Connect(ctx); err != nil {
 		log.Fatal(err)
 	}
@@ -91,10 +112,10 @@ func main() {
 	}); err != nil {
 		fail("GetOpenOrders: %v", err)
 	}
-	var account *godark.AccountMarginUpdate
+	var margin *godark.AccountSummaryUpdate
 	if err := retryRead(func() error {
 		var err error
-		account, err = client.GetAccount(ctx)
+		margin, err = client.GetAccount(ctx)
 		return err
 	}); err != nil {
 		fail("GetAccount: %v", err)
@@ -102,10 +123,10 @@ func main() {
 	fmt.Printf("positions: %d rows\n", len(positions.Rows))
 	fmt.Printf("open_orders: %d rows\n", len(orders.Rows))
 	collateral := "?"
-	if account.Account != nil {
-		collateral = account.Account.TotalCollateral
+	if margin.Summary != nil {
+		collateral = margin.Summary.CashBalance
 	}
-	fmt.Printf("account total_collateral=%s\n", collateral)
+	fmt.Printf("account cash_balance=%s\n", collateral)
 	if err := client.Disconnect(ctx); err != nil {
 		log.Fatalf("Disconnect: %v", err)
 	}

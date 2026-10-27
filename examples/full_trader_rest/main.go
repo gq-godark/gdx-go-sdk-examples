@@ -1,16 +1,16 @@
 // REST-only trader demo — auth + encrypted snapshots + place/modify/cancel.
 //
-// Prices and sizes are decimal strings only (not float64). Do not set
-// ClientOrderID: REST place does not register it. Registration happens only
-// after a successful WebSocket place, and only on HTTP 200.
+// Prices and sizes are decimal strings only (not float64). A ClientOrderID
+// is sealed inside the encrypted place. The sequencer owns the live mapping.
 //
-// The limit is a post-only buy at least 500 below the live mark, size 0.001.
+// The limit is a post-only buy at least 500 below the live mark, rounded to
+// the instrument tick_size from GET /api/v1/instruments, size 0.001.
 // GODARK_EDGE_URL / GDX_EDGE_URL (or the REST URL aliases) select the host.
 // There is no hardcoded mark and no fallback to the public testnet host when
-// an edge URL is set.
+// an edge URL is set. Each protected request is Ed25519-signed.
 //
 //	GODARK_EDGE_URL=https://api.devnet.godark-dex.com \
-//	GODARK_API_KEY_ID=... GODARK_API_SECRET=... GODARK_PASSPHRASE=... \
+//	GODARK_API_KEY_ID=... GODARK_PRIVATE_KEY=<PEM or path> \
 //	GODARK_ACCOUNT=<Solana base58 account> \
 //	  go run ./examples/full_trader_rest
 package main
@@ -42,22 +42,17 @@ func main() {
 	}
 
 	keyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
-	secret := envloader.First("GODARK_API_SECRET", "GDX_API_SECRET")
-	passphrase := envloader.First("GODARK_PASSPHRASE", "GDX_PASSPHRASE")
-	legacyKey := envloader.First("GODARK_API_KEY", "GDX_API_KEY")
+	privateKey := envloader.PrivateKey()
+	account := envloader.First("GODARK_ACCOUNT", "GDX_ACCOUNT")
+	if keyID == "" || privateKey == "" || account == "" {
+		log.Fatal("Set GODARK_API_KEY_ID, GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH), and GODARK_ACCOUNT (localnet: " + godark.LocalnetAccount + ")")
+	}
 
 	cfg := godark.RestClientConfig{
-		BaseURL: base,
-		Account: envloader.First("GODARK_ACCOUNT", "GDX_ACCOUNT"),
-	}
-	if keyID != "" && secret != "" {
-		cfg.APIKeyID = keyID
-		cfg.APISecret = secret
-		cfg.Passphrase = passphrase
-	} else if legacyKey != "" {
-		cfg.APIKey = legacyKey
-	} else {
-		log.Fatal("Set GODARK_API_KEY_ID, GODARK_API_SECRET and GODARK_PASSPHRASE in .env")
+		BaseURL:    base,
+		APIKeyID:   keyID,
+		PrivateKey: privateKey,
+		Account:    account,
 	}
 
 	client, err := godark.NewRestClient(cfg)
@@ -105,7 +100,7 @@ func run(ctx context.Context, client *godark.GodarkRestClient) int {
 	}
 	fmt.Println("positions", len(pos.Rows))
 
-	var acct *godark.AccountMarginUpdate
+	var acct *godark.AccountSummaryUpdate
 	if err := retryRead(func() error {
 		var err error
 		acct, err = client.GetAccount(ctx)
@@ -114,8 +109,8 @@ func run(ctx context.Context, client *godark.GodarkRestClient) int {
 		fmt.Fprintf(os.Stderr, "GetAccount: %v\n", err)
 		return 1
 	}
-	if acct.Account != nil {
-		fmt.Println("account total_collateral=", acct.Account.TotalCollateral)
+	if acct.Summary != nil {
+		fmt.Println("account cash_balance=", acct.Summary.CashBalance)
 	}
 
 	oi, oiErr := client.GetOpenInterest(ctx)
@@ -127,7 +122,17 @@ func run(ctx context.Context, client *godark.GodarkRestClient) int {
 		fmt.Fprintf(os.Stderr, "live mark: %v\n", err)
 		return 1
 	}
-	limitPrice, err := envloader.PostOnlyBuy(mark, 0)
+	instruments, err := client.GetInstruments(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "GetInstruments: %v\n", err)
+		return 1
+	}
+	tick, err := envloader.InstrumentTick(instruments, symbol)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tick: %v\n", err)
+		return 1
+	}
+	limitPrice, err := envloader.PostOnlyBuy(mark, 0, tick)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "buy price: %v\n", err)
 		return 1
@@ -154,7 +159,7 @@ func run(ctx context.Context, client *godark.GodarkRestClient) int {
 	if wait := cancelWait - time.Since(placedAt); wait > 0 {
 		time.Sleep(wait)
 	}
-	newPrice, err := envloader.PostOnlyBuy(mark, 1)
+	newPrice, err := envloader.PostOnlyBuy(mark, 1, tick)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "modify price: %v\n", err)
 		cancelOwn(ctx, client, ack.OrderID, placedAt)
@@ -169,8 +174,10 @@ func run(ctx context.Context, client *godark.GodarkRestClient) int {
 		return 1
 	}
 	fmt.Println("modified success=", mod.Success, "price=", newPrice)
+	modifiedAt := time.Now()
 
-	if err := cancelOwn(ctx, client, ack.OrderID, placedAt); err != nil {
+	// A reprice restarts the minimum rest time.
+	if err := cancelOwn(ctx, client, ack.OrderID, modifiedAt); err != nil {
 		envloader.PrintOrderError("CancelOrder", err)
 		return 1
 	}

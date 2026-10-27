@@ -40,7 +40,7 @@ func (*MarginAlert) isSequencerPush()          {}
 func (*FundingRateUpdate) isSequencerPush()    {}
 func (*SettlementUpdate) isSequencerPush()     {}
 func (*LeverageSettings) isSequencerPush()     {}
-func (*AccountMarginUpdate) isSequencerPush()  {}
+func (*AccountSummaryUpdate) isSequencerPush() {}
 func (*UnknownSequencerPush) isSequencerPush() {}
 
 // ---------------------------------------------------------------------------
@@ -269,6 +269,13 @@ func BuildPlaceOrderRequest(
 	if options.SlippageBps != nil {
 		place.SlippageBps = options.SlippageBps
 	}
+	id, err := normalizeClientOrderID(options.ClientOrderID)
+	if err != nil {
+		return nil, err
+	}
+	if id != "" {
+		place.ClientOrderId = &id
+	}
 
 	return proto.Marshal(place)
 }
@@ -431,6 +438,195 @@ func BuildGetAccountRequest(userUUID, correlationID []byte) ([]byte, error) {
 		CorrelationId: correlationIDBodyBytes(correlationID),
 	}
 	return proto.Marshal(inner)
+}
+
+// BuildGetOrderRequest serializes a bare GetOrderRequest. Exactly one of
+// orderID (non-zero) or clientOrderID selects the order. A present
+// clientOrderID must be 1-64 chars of [A-Za-z0-9_-] after trimming.
+func BuildGetOrderRequest(userUUID, correlationID []byte, orderID uint64, clientOrderID string) ([]byte, error) {
+	clientOrderID, err := normalizeClientOrderID(clientOrderID)
+	if err != nil {
+		return nil, err
+	}
+	hasID := orderID != 0
+	hasClient := clientOrderID != ""
+	if hasID == hasClient {
+		return nil, fmt.Errorf("get order requires exactly one of order_id or client_order_id")
+	}
+	inner := &sequencerpb.GetOrderRequest{
+		Account:       userUUID,
+		OrderId:       orderID,
+		CorrelationId: correlationIDBodyBytes(correlationID),
+	}
+	if hasClient {
+		inner.OrderId = 0
+		inner.ClientOrderId = &clientOrderID
+	}
+	return proto.Marshal(inner)
+}
+
+// ParsePrivateGetOrder decodes a decrypted Get Order body. messageType is the
+// response header discriminant (`get_order` or `ack`). An ack with
+// ORDER_NOT_FOUND is authoritative only when carried by an explicit ack.
+func ParsePrivateGetOrder(messageType string, plaintext []byte) (*OrderRow, error) {
+	mt := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(messageType)), "-", "_")
+	if mt == "ack" || mt == "get_order" || mt == "" {
+		// Field 2 of GetOrderReply is the order. The legacy NodeResponse
+		// unwrapper reads that same tag as a fill, so the ack parser says
+		// the body is not an ack. The bytes are the private order.
+		if row, err := orderRowFromGetOrderReply(plaintext); err == nil && row != nil && row.OrderID != "" {
+			return row, nil
+		}
+	}
+	switch mt {
+	case "ack":
+		return nil, orderResultFromAckPlaintext(plaintext)
+	case "get_order":
+		return orderRowFromGetOrderReply(plaintext)
+	default:
+		return nil, newOrderError(fmt.Sprintf("expected get_order reply, got %q", messageType), "")
+	}
+}
+
+func orderRowFromGetOrderReply(plaintext []byte) (*OrderRow, error) {
+	var reply sequencerpb.GetOrderReply
+	if err := proto.Unmarshal(plaintext, &reply); err != nil {
+		return nil, err
+	}
+	row := reply.GetOrder()
+	if row == nil || (row.GetOrderId() == 0 && row.GetOrderStatus() != commonpb.OrderStatus_ORDER_STATUS_REJECTED) {
+		return nil, fmt.Errorf("malformed Get Order reply: missing venue order")
+	}
+	return orderRowFromProto(row), nil
+}
+
+func orderResultFromAckPlaintext(plaintext []byte) error {
+	var msg sequencerpb.AckMessage
+	if err := proto.Unmarshal(plaintext, &msg); err != nil {
+		return err
+	}
+	ack := nodeAckFromProto(&msg)
+	if ack.Success && ack.ErrorCode == nil {
+		return newOrderError("expected get_order reply", "")
+	}
+	if ack.ErrorCode != nil && *ack.ErrorCode == uint32(commonpb.OrderErrorCode_ORDER_ERROR_CODE_ORDER_NOT_FOUND) {
+		return newOrderNotFoundError()
+	}
+	if ack.ErrorCode != nil {
+		code := int32(*ack.ErrorCode)
+		return MakeOrderErrorFromCode(&code, ack.RejectText)
+	}
+	return MakeOrderErrorFromJSON(ack.RejectText, "")
+}
+
+func orderRowFromProto(row *sequencerpb.OrderRow) *OrderRow {
+	out := &OrderRow{
+		OrderID:       fmt.Sprintf("%d", row.GetOrderId()),
+		SymbolID:      int64(row.GetSymbolId()),
+		Price:         row.GetPrice(),
+		Quantity:      row.GetQuantity(),
+		FilledQty:     row.GetFilledQty(),
+		RemainingQty:  row.GetRemainingQty(),
+		Leverage:      int32(row.GetLeverage()),
+		Timestamp:     row.GetTimestamp(),
+		CorrelationID: correlationIDToUint64(row.GetCorrelationId()),
+		ReduceOnly:    row.GetReduceOnly(),
+		PostOnly:      row.GetPostOnly(),
+		ClientOrderID: row.GetClientOrderId(),
+	}
+	if side, ok := sideEnumFromProto(int32(row.GetSide())); ok {
+		out.Side = side
+	}
+	if ot, ok := orderTypeEnumFromProto(int32(row.GetOrderType())); ok {
+		out.OrderType = ot
+	}
+	if st, ok := orderStatusEnumFromProto(int32(row.GetOrderStatus())); ok {
+		out.Status = st
+	}
+	if tif, ok := timeInForceEnumFromProto(int32(row.GetTimeInForce())); ok {
+		out.TimeInForce = tif
+	}
+	if row.ExpiryTime != nil {
+		v := row.GetExpiryTime()
+		out.ExpiryTime = &v
+	}
+	if row.TakeProfit != nil {
+		out.TakeProfit = row.GetTakeProfit()
+	}
+	if row.StopLoss != nil {
+		out.StopLoss = row.GetStopLoss()
+	}
+	if row.TpslStatus != nil {
+		out.TpslStatus = tpslStatusName(row.GetTpslStatus())
+	}
+	if row.CloseReason != nil {
+		out.CloseReason = closeReasonName(row.GetCloseReason())
+	}
+	if row.PegOffsetBps != nil {
+		v := row.GetPegOffsetBps()
+		out.PegOffsetBps = &v
+	}
+	if row.TriggerPrice != nil {
+		out.TriggerPrice = row.GetTriggerPrice()
+	}
+	if row.AvgFillPrice != nil {
+		out.AvgFillPrice = row.GetAvgFillPrice()
+	}
+	if row.CancelReason != nil {
+		if reason, ok := cancelReasonEnumFromProto(int32(row.GetCancelReason())); ok {
+			out.CancelReason = reason
+		}
+	}
+	if row.RejectReasonCode != nil {
+		v := row.GetRejectReasonCode()
+		out.RejectReasonCode = &v
+	}
+	if row.RealizedPnl != nil {
+		out.RealizedPnl = row.GetRealizedPnl()
+	}
+	if row.TradingFee != nil {
+		out.TradingFee = row.GetTradingFee()
+	}
+	if row.TerminalTimestamp != nil {
+		v := row.GetTerminalTimestamp()
+		out.TerminalTimestamp = &v
+	}
+	if row.TriggeredOrderId != nil {
+		out.TriggeredOrderID = strconv.FormatUint(row.GetTriggeredOrderId(), 10)
+	}
+	return out
+}
+
+func tpslStatusName(v commonpb.TpslStatus) string {
+	switch v {
+	case commonpb.TpslStatus_TPSL_STATUS_PENDING:
+		return "PENDING"
+	case commonpb.TpslStatus_TPSL_STATUS_ACTIVE:
+		return "ACTIVE"
+	case commonpb.TpslStatus_TPSL_STATUS_TRIGGERED:
+		return "TRIGGERED"
+	case commonpb.TpslStatus_TPSL_STATUS_CANCELLED:
+		return "CANCELLED"
+	default:
+		return ""
+	}
+}
+
+func closeReasonName(v commonpb.CloseReason) string {
+	switch v {
+	case commonpb.CloseReason_CLOSE_REASON_MANUAL:
+		return "MANUAL"
+	case commonpb.CloseReason_CLOSE_REASON_TAKE_PROFIT:
+		return "TAKE_PROFIT"
+	case commonpb.CloseReason_CLOSE_REASON_STOP_LOSS:
+		return "STOP_LOSS"
+	case commonpb.CloseReason_CLOSE_REASON_ADL:
+		return "ADL"
+	case commonpb.CloseReason_CLOSE_REASON_LIQUIDATION:
+		return "LIQUIDATION"
+	default:
+		return ""
+	}
 }
 
 // BuildModifyOrderRequest serializes a bare ModifyOrderInput for the HPKE-sealed body.
@@ -760,8 +956,8 @@ func unwrapLegacyNodeResponse(data []byte) (variant string, inner []byte, ok boo
 
 func normalizeExpectedSnapshotVariant(messageType string) string {
 	switch strings.ReplaceAll(messageType, "-", "_") {
-	case "account_margin", "account_update":
-		return "account_margin_update"
+	case "account_margin", "account_margin_update", "account_update":
+		return "account_summary_update"
 	default:
 		return strings.ReplaceAll(messageType, "-", "_")
 	}
@@ -885,11 +1081,15 @@ func ParseMassQuoteAck(data []byte) (*MassQuoteAck, bool, error) {
 		})
 	}
 	return &MassQuoteAck{
-		Success:  success,
-		Sequence: fmt.Sprintf("%d", a.Sequence),
-		Results:  results,
+		Success:    success && !nonZeroCode(a.ErrorCode),
+		Sequence:   fmt.Sprintf("%d", a.Sequence),
+		Results:    results,
+		ErrorCode:  a.ErrorCode,
+		RejectText: a.GetRejectText(),
 	}, true, nil
 }
+
+func nonZeroCode(code *uint32) bool { return code != nil && *code != 0 }
 
 // ParseBatchCancelAck decodes a BatchCancelAck (legacy wrapper or direct message).
 func ParseBatchCancelAck(data []byte) (*BatchCancelAck, bool, error) {
@@ -914,9 +1114,11 @@ func ParseBatchCancelAck(data []byte) (*BatchCancelAck, bool, error) {
 		})
 	}
 	return &BatchCancelAck{
-		Success:  success,
-		Sequence: fmt.Sprintf("%d", a.Sequence),
-		Results:  results,
+		Success:    success && !nonZeroCode(a.ErrorCode),
+		Sequence:   fmt.Sprintf("%d", a.Sequence),
+		Results:    results,
+		ErrorCode:  a.ErrorCode,
+		RejectText: a.GetRejectText(),
 	}, true, nil
 }
 
@@ -967,30 +1169,90 @@ func unmarshalOpenOrdersSnapshot(payload []byte) (*OpenOrdersSnapshot, error) {
 	}, nil
 }
 
-// ParseAccountMarginUpdate maps a sequencer AccountMarginUpdate proto to the
-// public snapshot type.
-func ParseAccountMarginUpdate(msg *sequencerpb.AccountMarginUpdate) *AccountMarginUpdate {
+// ParseAccountSummaryUpdate maps a sequencer AccountSummaryUpdate proto to the
+// public snapshot type. A missing summary stays nil.
+func ParseAccountSummaryUpdate(msg *sequencerpb.AccountSummaryUpdate) *AccountSummaryUpdate {
 	if msg == nil {
-		return &AccountMarginUpdate{}
+		return &AccountSummaryUpdate{}
 	}
-	out := &AccountMarginUpdate{
+	out := &AccountSummaryUpdate{
 		OwnerAccount:    accountBytesToString(msg.Account),
 		ServerTimestamp: msg.ServerTimestamp,
 		CorrelationID:   correlationIDToUint64(msg.CorrelationId),
+		AsOfTx:          msg.AsOfTx,
 	}
 	if a := msg.Summary; a != nil {
-		out.Account = &AccountMarginSummary{
-			TotalCollateral:     a.TotalCollateral,
-			PositionMargin:      a.PositionMargin,
-			ReservedOrderMargin: a.ReservedOrderMargin,
-			FreeCollateral:      a.FreeCollateral,
-			AccountEquity:       a.AccountEquity,
-			UnrealizedPnl:       a.UnrealizedPnl,
-			CrossAvailable:      a.CrossAvailable,
-			RealizedPnl:         a.RealizedPnl,
-		}
+		out.Summary = accountSummaryFromProto(a)
 	}
 	return out
+}
+
+func accountSummaryFromProto(a *sequencerpb.AccountSummary) *AccountSummary {
+	return &AccountSummary{
+		CashBalance:        a.CashBalance,
+		UnrealizedPnl:      a.UnrealizedPnl,
+		Equity:             a.Equity,
+		PositionMargin:     a.PositionMargin,
+		OrderMargin:        a.OrderMargin,
+		InitialMargin:      a.InitialMargin,
+		MaintenanceMargin:  a.MaintenanceMargin,
+		Available:          a.Available,
+		Withdrawable:       a.Withdrawable,
+		PendingWithdrawals: a.PendingWithdrawals,
+		RealizedPnl:        a.RealizedPnl,
+	}
+}
+
+func jsonStringField(m map[string]any, key string) string {
+	switch v := m[key].(type) {
+	case string:
+		return v
+	case nil:
+		return ""
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+// ParseCleartextAccountUpdate maps a plaintext WebSocket account_update.
+// summary is an AccountSummary object or JSON null. Null means unknown:
+// Summary is nil and balance is empty. The frame has no risk object.
+func ParseCleartextAccountUpdate(msg map[string]any) (*BalanceUpdate, *AccountSummaryUpdate, bool) {
+	typ, _ := msg["type"].(string)
+	if typ != "account_update" {
+		return nil, nil, false
+	}
+	ts := coerceUint64(msg["timestamp"])
+	var summary *AccountSummary
+	if raw, ok := msg["summary"]; ok && raw != nil {
+		if m, ok := raw.(map[string]any); ok {
+			summary = &AccountSummary{
+				CashBalance:        jsonStringField(m, "cash_balance"),
+				UnrealizedPnl:      jsonStringField(m, "unrealized_pnl"),
+				Equity:             jsonStringField(m, "equity"),
+				PositionMargin:     jsonStringField(m, "position_margin"),
+				OrderMargin:        jsonStringField(m, "order_margin"),
+				InitialMargin:      jsonStringField(m, "initial_margin"),
+				MaintenanceMargin:  jsonStringField(m, "maintenance_margin"),
+				Available:          jsonStringField(m, "available"),
+				Withdrawable:       jsonStringField(m, "withdrawable"),
+				PendingWithdrawals: jsonStringField(m, "pending_withdrawals"),
+				RealizedPnl:        jsonStringField(m, "realized_pnl"),
+			}
+		}
+	}
+	balance := ""
+	if summary != nil {
+		balance = summary.CashBalance
+	}
+	return &BalanceUpdate{
+			Timestamp: ts,
+			Balance:   balance,
+		}, &AccountSummaryUpdate{
+			ServerTimestamp: ts,
+			Summary:         summary,
+			AsOfTx:          coerceUint64(msg["as_of_tx"]),
+		}, true
 }
 
 // ParsePositionsSnapshotFromNodeResponse decodes positions snapshot REST plaintext.
@@ -1008,15 +1270,15 @@ func ParsePositionsSnapshotFromNodeResponse(data []byte) (*PositionsSnapshot, er
 
 // NodeResponseVariant is the parsed union of synchronous NodeResponse replies.
 type NodeResponseVariant struct {
-	Kind          string
-	Ack           *NodeAck
-	OpenOrders    *OpenOrdersSnapshot
-	Positions     *PositionsSnapshot
-	AccountMargin *AccountMarginUpdate
-	MassQuote     *MassQuoteAck
-	BatchCancel   *BatchCancelAck
-	BatchModify   *BatchModifyAck
-	CountAck      *CountAck
+	Kind           string
+	Ack            *NodeAck
+	OpenOrders     *OpenOrdersSnapshot
+	Positions      *PositionsSnapshot
+	AccountSummary *AccountSummaryUpdate
+	MassQuote      *MassQuoteAck
+	BatchCancel    *BatchCancelAck
+	BatchModify    *BatchModifyAck
+	CountAck       *CountAck
 }
 
 // ParseNodeResponseVariant decodes REST snapshot/ack plaintext into a public variant.
@@ -1058,14 +1320,14 @@ func decodeNodeResponseVariant(data []byte, variant string, payload []byte) (*No
 			Kind:      "positions_snapshot",
 			Positions: ParsePositionsSnapshot(&s),
 		}, nil
-	case "account_margin_update", "account_update":
-		var s sequencerpb.AccountMarginUpdate
+	case "account_summary_update", "account_margin_update", "account_update":
+		var s sequencerpb.AccountSummaryUpdate
 		if err := proto.Unmarshal(payload, &s); err != nil {
 			return nil, err
 		}
 		return &NodeResponseVariant{
-			Kind:          "account_margin_update",
-			AccountMargin: ParseAccountMarginUpdate(&s),
+			Kind:           "account_summary_update",
+			AccountSummary: ParseAccountSummaryUpdate(&s),
 		}, nil
 	case "mass_quote_ack":
 		ack, ok, err := ParseMassQuoteAck(data)
@@ -1309,9 +1571,11 @@ func ParseBatchModifyAck(data []byte) (*BatchModifyAck, bool, error) {
 		})
 	}
 	return &BatchModifyAck{
-		Success:  success,
-		Sequence: fmt.Sprintf("%d", a.Sequence),
-		Results:  results,
+		Success:    success && !nonZeroCode(a.ErrorCode),
+		Sequence:   fmt.Sprintf("%d", a.Sequence),
+		Results:    results,
+		ErrorCode:  a.ErrorCode,
+		RejectText: a.GetRejectText(),
 	}, true, nil
 }
 
@@ -1370,6 +1634,15 @@ func ParseOrderUpdate(data []byte) (*OrderUpdate, error) {
 	}
 	if msg.RealizedPnl != nil {
 		out.RealizedPnl = *msg.RealizedPnl
+	}
+	if msg.AvgFillPrice != nil {
+		out.AvgFillPrice = *msg.AvgFillPrice
+	}
+	if msg.TradingFee != nil {
+		out.TradingFee = *msg.TradingFee
+	}
+	if msg.TriggeredOrderId != nil {
+		out.TriggeredOrderID = strconv.FormatUint(*msg.TriggeredOrderId, 10)
 	}
 	return out, nil
 }
@@ -1508,12 +1781,12 @@ func ParseSequencerToEdgeMessage(data []byte, messageType string) (SequencerPush
 			return nil, err
 		}
 		return ParseLeverageSettings(&ls), nil
-	case "account_margin_update", "account_update":
-		var margin sequencerpb.AccountMarginUpdate
+	case "account_summary_update", "account_margin_update", "account_update":
+		var margin sequencerpb.AccountSummaryUpdate
 		if err := proto.Unmarshal(data, &margin); err != nil {
 			return nil, err
 		}
-		return ParseAccountMarginUpdate(&margin), nil
+		return ParseAccountSummaryUpdate(&margin), nil
 	default:
 		return &UnknownSequencerPush{OneofField: messageType}, nil
 	}

@@ -2,11 +2,11 @@ package godark
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,6 +24,11 @@ import (
 
 const defaultRestBaseURL = "https://api.godark-dex.com"
 
+// LocalnetAccount is the Solana account the local edge binds to API keys.
+// REST does not return it: set RestClientConfig.Account or GODARK_ACCOUNT /
+// GDX_ACCOUNT. WebSocket login still returns the account in auth_result.
+const LocalnetAccount = "4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM"
+
 // REST-local HPKE sequencer pins (Track A). Do not fill client.go
 // testnetHpkeStaticPublicKeyHex / devnetHpkeStaticPublicKeyHex here — those
 // are reserved for the separate WS pin PR.
@@ -33,12 +38,11 @@ const (
 )
 
 // RestClientConfig is the constructor input for NewRestClient. Either APIKey
-// (legacy single opaque key) OR APIKeyID + APISecret (key-pair) must be set.
+// (legacy single opaque key, cannot sign) OR APIKeyID + PrivateKey must be set.
 type RestClientConfig struct {
 	APIKey     string
 	APIKeyID   string
-	APISecret  string
-	Passphrase string
+	PrivateKey string
 
 	// BaseURL is the REST origin (e.g. "https://api.godark-dex.com"). If
 	// empty, the SDK tries `GODARK_REST_URL` / `GDX_REST_URL`, then derives
@@ -46,8 +50,10 @@ type RestClientConfig struct {
 	// `https://host`), then falls back to the default production URL.
 	BaseURL string
 
-	// Account is a Solana base58 fallback for legacy local edges that omit the
-	// current account-bearing JWT subject.
+	// Account is the Solana base58 account for encrypted REST bodies. The edge
+	// resolves the same account from the API key and does not return a JWT.
+	// Also read from GODARK_ACCOUNT / GDX_ACCOUNT. On localnet this is
+	// LocalnetAccount.
 	Account string
 
 	// UserUUID is retained for source compatibility and legacy metadata only.
@@ -67,44 +73,66 @@ type RestClientConfig struct {
 	// SymbolMap overrides the embedded default symbol map.
 	SymbolMap map[string]int64
 
-	// HTTPClient is forwarded to the REST transport. Pass nil for a 30s
+	// DefaultSymbol is the header symbol for Get Order when no order symbol
+	// is known. Empty uses BTC-USDC-PERP when present, else the lowest id in
+	// SymbolMap.
+	DefaultSymbol string
+
+	// HTTPClient is forwarded to the REST transport. Pass nil for a 45s
 	// default.
 	HTTPClient *http.Client
 }
+
+// String redacts PrivateKey. fmt uses it for %v and %+v.
+func (c RestClientConfig) String() string {
+	c.PrivateKey = redactSecret(c.PrivateKey)
+	type alias RestClientConfig
+	return fmt.Sprintf("%+v", alias(c))
+}
+
+// GoString redacts PrivateKey. fmt uses it for %#v.
+func (c RestClientConfig) GoString() string {
+	c.PrivateKey = redactSecret(c.PrivateKey)
+	type alias RestClientConfig
+	return fmt.Sprintf("%#v", alias(c))
+}
+
+// restRecoveryTimeout is the fresh budget for the Get Order that follows an
+// unknown REST place (HTTP 408 / 5xx / network failure).
+const restRecoveryTimeout = 45 * time.Second
 
 // GodarkRestClient exposes REST account, market, and encrypted trading
 // endpoints. Each encrypted request uses one-shot HPKE (encapped_key +
 // request_id); there is no persistent REST session.
 type GodarkRestClient struct {
-	legacyToken string
-	apiKeyID    string
-	apiSecret   string
-	passphrase  string
-	baseURL     string
+	legacyToken    string
+	apiKeyID       string
+	privateKey     ed25519.PrivateKey
+	baseURL        string
 	symbolMap      map[string]int64
+	defaultSymbol  string
 	instrumentDecs map[string]InstrumentDecimals
 	http           *rest.Transport
 	hpkePinHex     string
 	fallback       string
 
-	mu             sync.RWMutex
-	bearer         string
-	account        string
-	userUUID       string
-	tokenScope     string
-	walletAddr     string
-	localCOIDIndex map[string]string
-	nextRequestID  atomic.Uint64
+	mu            sync.RWMutex
+	connected     bool
+	signer        *rest.Signer
+	account       string
+	userUUID      string
+	walletAddr    string
+	nextRequestID atomic.Uint64
 }
 
 // NewRestClient validates the config and returns an unconnected client.
-// Call Connect to obtain a bearer token before encrypted trading RPCs.
+// Call Connect before protected RPCs. Connect does not mint a token; each
+// protected request is Ed25519-signed.
 func NewRestClient(cfg RestClientConfig) (*GodarkRestClient, error) {
 	creds, err := resolveRestCredentials(RestClientConfig{
 		APIKey:     cfg.APIKey,
 		APIKeyID:   cfg.APIKeyID,
-		APISecret:  cfg.APISecret,
-		Passphrase: cfg.Passphrase,
+		PrivateKey: cfg.PrivateKey,
 	})
 	if err != nil {
 		return nil, err
@@ -123,15 +151,14 @@ func NewRestClient(cfg RestClientConfig) (*GodarkRestClient, error) {
 	c := &GodarkRestClient{
 		legacyToken:    creds.legacyToken,
 		apiKeyID:       creds.apiKeyID,
-		apiSecret:      creds.apiSecret,
-		passphrase:     creds.passphrase,
+		privateKey:     creds.privateKey,
 		baseURL:        base,
 		symbolMap:      symMap,
+		defaultSymbol:  strings.TrimSpace(cfg.DefaultSymbol),
 		instrumentDecs: make(map[string]InstrumentDecimals),
 		http:           rest.New(base, cfg.HTTPClient),
 		hpkePinHex:     resolveRestHpkePin(cfg.HpkeStaticPublicKeyHex, env),
 		fallback:       resolveAccount(cfg.Account),
-		localCOIDIndex: make(map[string]string),
 	}
 	c.nextRequestID.Store(1)
 	return c, nil
@@ -140,35 +167,31 @@ func NewRestClient(cfg RestClientConfig) (*GodarkRestClient, error) {
 type restCredentials struct {
 	legacyToken string
 	apiKeyID    string
-	apiSecret   string
-	passphrase  string
+	privateKey  ed25519.PrivateKey
 }
 
 func resolveRestCredentials(cfg RestClientConfig) (restCredentials, error) {
-	if cfg.APIKeyID != "" || cfg.APISecret != "" {
-		if cfg.APIKeyID == "" || cfg.APISecret == "" {
-			return restCredentials{}, errors.New("APIKeyID and APISecret must be provided together")
+	if cfg.APIKeyID != "" || strings.TrimSpace(cfg.PrivateKey) != "" {
+		if cfg.APIKeyID == "" {
+			return restCredentials{}, errors.New("APIKeyID and PrivateKey must be provided together")
 		}
 		if cfg.APIKey != "" {
-			return restCredentials{}, errors.New("use either APIKey or (APIKeyID + APISecret), not both")
+			return restCredentials{}, errors.New("use either APIKey or (APIKeyID + PrivateKey), not both")
 		}
-		passphrase, err := resolvePassphrase(cfg.Passphrase)
+		pemText, err := resolvePrivateKey(cfg.PrivateKey)
 		if err != nil {
 			return restCredentials{}, err
 		}
-		return restCredentials{
-			apiKeyID:   cfg.APIKeyID,
-			apiSecret:  cfg.APISecret,
-			passphrase: passphrase,
-		}, nil
+		key, err := rest.ParsePKCS8PrivateKey(pemText)
+		if err != nil {
+			return restCredentials{}, err
+		}
+		return restCredentials{apiKeyID: cfg.APIKeyID, privateKey: key}, nil
 	}
 	if cfg.APIKey != "" {
-		if strings.TrimSpace(cfg.Passphrase) != "" {
-			return restCredentials{}, errors.New("Passphrase must not be set when using legacy APIKey")
-		}
 		return restCredentials{legacyToken: cfg.APIKey}, nil
 	}
-	return restCredentials{}, errors.New("provide APIKey or both APIKeyID + APISecret")
+	return restCredentials{}, errors.New("provide APIKey or both APIKeyID + PrivateKey")
 }
 
 // IsSessionEstablished is always false: REST uses one-shot HPKE per request.
@@ -194,68 +217,25 @@ func (c *GodarkRestClient) Account() string {
 	return c.account
 }
 
-// BearerToken returns the active bearer token (or "" if not connected).
-func (c *GodarkRestClient) BearerToken() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.bearer
-}
-
-// TokenScope returns the OAuth scope string from the last auth/token response.
-func (c *GodarkRestClient) TokenScope() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.tokenScope
-}
-
-// Connect authenticates REST requests via POST /api/v1/auth/token. The current
-// encrypted-wire account is resolved from the response, JWT sub, or fallback.
+// Connect prepares Ed25519 signing. The edge resolves the account from the API
+// key and does not return a JWT, so Account (or GODARK_ACCOUNT / GDX_ACCOUNT)
+// must already be set. Public GETs do not require Connect.
 func (c *GodarkRestClient) Connect(ctx context.Context) error {
-	var (
-		authData map[string]any
-		err      error
-	)
-	if c.apiKeyID != "" {
-		authData, err = c.http.AuthTokenClientCredentials(ctx, c.apiKeyID, c.apiSecret, c.passphrase)
-	} else {
-		authData, err = c.http.AuthTokenLegacy(ctx, c.legacyToken)
+	if c.apiKeyID == "" || c.privateKey == nil {
+		return newAuthenticationError("REST requests are Ed25519-signed; set APIKeyID and PrivateKey (legacy APIKey cannot sign)")
 	}
-	if err != nil {
-		return newAuthenticationError(err.Error())
-	}
-
-	bearer, _ := authData["access_token"].(string)
-	if bearer == "" {
-		bearer, _ = authData["token"].(string)
-	}
-	if bearer == "" {
-		return newAuthenticationError("auth/token missing access_token/token")
-	}
-
-	account, _ := authData["account"].(string)
-	account = strings.TrimSpace(account)
-	if account == "" {
-		if parsed, ok := accountFromAccessTokenJWT(bearer); ok {
-			account = parsed
-		}
-	}
-	if account == "" {
-		account = strings.TrimSpace(c.fallback)
-	}
+	account := strings.TrimSpace(c.fallback)
 	if _, err := identity.AccountToBytes(account); err != nil {
 		return newAuthenticationError(
-			"REST auth succeeded but account is missing or invalid; " +
-				"set RestClientConfig.Account or GODARK_ACCOUNT / GDX_ACCOUNT for a legacy local edge",
+			"the edge does not return the account on REST; set RestClientConfig.Account or GODARK_ACCOUNT / GDX_ACCOUNT" +
+				" (localnet account " + LocalnetAccount + ")",
 		)
 	}
 
-	scope, _ := authData["scope"].(string)
-
 	c.mu.Lock()
-	c.bearer = bearer
+	c.connected = true
+	c.signer = rest.NewSignerFromKey(c.apiKeyID, c.privateKey)
 	c.account = account
-	c.userUUID, _ = authData["user_uuid"].(string)
-	c.tokenScope = scope
 	c.mu.Unlock()
 
 	if err := c.refreshInstruments(ctx); err != nil {
@@ -265,45 +245,48 @@ func (c *GodarkRestClient) Connect(ctx context.Context) error {
 	return nil
 }
 
-// Disconnect revokes the bearer and resets local state.
-// Revocation is best-effort: errors are silently ignored.
+// Disconnect clears local signing state. There is no token to revoke.
 func (c *GodarkRestClient) Disconnect(ctx context.Context) error {
-	c.mu.RLock()
-	bearer := c.bearer
-	c.mu.RUnlock()
-	if bearer != "" {
-		_, _ = c.http.RevokeToken(ctx, bearer)
-	}
 	c.mu.Lock()
-	c.bearer = ""
+	c.connected = false
+	c.signer = nil
 	c.account = ""
 	c.userUUID = ""
-	c.tokenScope = ""
 	c.walletAddr = ""
-	c.localCOIDIndex = make(map[string]string)
 	c.mu.Unlock()
 	return nil
+}
+
+func (c *GodarkRestClient) requestSigner() *rest.Signer {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.requestSignerLocked()
+}
+
+func (c *GodarkRestClient) requestSignerLocked() *rest.Signer {
+	if !c.connected {
+		return nil
+	}
+	return c.signer
 }
 
 // -----------------------------------------------------------------------
 // Trading
 // -----------------------------------------------------------------------
 
-// PlaceOrderRestRequest is a REST place. ClientOrderID is not registered:
-// this edge arms place correlation only for a WebSocket place, so
-// POST /orders/_register_coid after a REST forward returns 400. Set
-// PlaceOrderRequest.ClientOrderID on GodarkClient.PlaceOrder instead.
+// PlaceOrderRestRequest is a REST place. ClientOrderID is sealed inside
+// PlaceOrderInput, same as the WebSocket client. The outer ClientOrderID
+// field is accepted when the embedded request leaves it empty.
 type PlaceOrderRestRequest struct {
 	PlaceOrderRequest
-	// ClientOrderID is rejected by PlaceOrder. Kept so existing composite
-	// literals still compile; the edge does not store a REST-place mapping.
 	ClientOrderID string
 }
 
 // PlaceOrder sends an encrypted place via `POST /api/v1/orders`.
 func (c *GodarkRestClient) PlaceOrder(ctx context.Context, req PlaceOrderRestRequest) (*OrderAck, error) {
-	if strings.TrimSpace(req.ClientOrderID) != "" || strings.TrimSpace(req.PlaceOrderRequest.ClientOrderID) != "" {
-		return nil, errors.New("client_order_id registration requires a WebSocket place; REST forward does not arm place correlation on this edge")
+	clientOrderID, err := placeClientOrderID(req.PlaceOrderRequest, req.ClientOrderID)
+	if err != nil {
+		return nil, fmt.Errorf("PlaceOrder: %w", err)
 	}
 	if err := c.ensureReady(); err != nil {
 		return nil, err
@@ -342,32 +325,22 @@ func (c *GodarkRestClient) PlaceOrder(ctx context.Context, req PlaceOrderRestReq
 		req.MinFillSize,
 		req.ExpiryTime,
 		corrID,
-		req.Options,
+		withPlaceClientOrderID(req.Options, clientOrderID),
 		decimals,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	ack, err := c.sendEncrypted(ctx, "place", uint64(symbolID), plaintext, corrID, "", "POST", "")
+	ack, err := c.sendEncrypted(ctx, "place", uint64(symbolID), plaintext, corrID, "POST", "")
 	if err != nil {
-		return nil, err
+		return recoverUnknownPlace(clientOrderID, err, func(coid string) (*OrderRow, error) {
+			qctx, cancel := recoveryContext(restRecoveryTimeout)
+			defer cancel()
+			return c.queryOrder(qctx, 0, coid, req.Symbol)
+		})
 	}
 	return ack, nil
-}
-
-// decimalCorrelationID is the place-header correlation id as a non-zero
-// decimal string. Wire bytes are big-endian, matching the hex header the
-// edge parses as a u128.
-func decimalCorrelationID(raw []byte) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	n := new(big.Int).SetBytes(raw)
-	if n.Sign() == 0 {
-		return ""
-	}
-	return n.String()
 }
 
 // CancelOrder sends an encrypted cancel via `DELETE /api/v1/orders/{id}`.
@@ -386,37 +359,36 @@ func (c *GodarkRestClient) CancelOrder(ctx context.Context, orderID, symbol stri
 	if err != nil {
 		return nil, fmt.Errorf("CancelOrder: invalid order_id %q: %w", orderID, err)
 	}
-	corrID := newCorrelationID()
-	plaintext, err := BuildCancelOrderRequest(oid, c.accountBytes(), uint64(symbolID), corrID)
+	return c.cancelOrderID(ctx, oid, uint64(symbolID))
+}
+
+// CancelOrderByClientID loads the private order by client id, then cancels
+// the venue order id on the row's symbol. symbol is kept for source
+// compatibility and is ignored. A terminal row (FILLED, CANCELLED, REJECTED,
+// TRIGGERED) returns OrderError ORDER_NOT_CANCELLABLE and sends no cancel.
+func (c *GodarkRestClient) CancelOrderByClientID(ctx context.Context, clientOrderID, symbol string) (*OrderAck, error) {
+	_ = symbol
+	row, err := c.GetOrderByClientID(ctx, clientOrderID)
 	if err != nil {
 		return nil, err
 	}
-	return c.sendEncrypted(ctx, "cancel", uint64(symbolID), plaintext, corrID, "", "DELETE", orderID)
+	oid, symbolID, err := cancellableRow(row)
+	if err != nil {
+		return nil, err
+	}
+	return c.cancelOrderID(ctx, oid, symbolID)
 }
 
-// CancelOrderByClientID resolves client_order_id with
-// GET /api/v1/orders?client_order_id= and cancels that order id.
-// The edge index is authoritative. A process-local entry is recorded only
-// after that GET returns HTTP 200 and is never used in place of the lookup.
-func (c *GodarkRestClient) CancelOrderByClientID(ctx context.Context, clientOrderID, symbol string) (*OrderAck, error) {
-	c.mu.RLock()
-	bearer := c.bearer
-	c.mu.RUnlock()
-	if bearer == "" {
-		return nil, newConnectionError("not connected")
+func (c *GodarkRestClient) cancelOrderID(ctx context.Context, orderID, symbolID uint64) (*OrderAck, error) {
+	if err := c.ensureReady(); err != nil {
+		return nil, err
 	}
-	row, err := c.http.GetOrderByClientOrderID(ctx, bearer, clientOrderID)
+	corrID := newCorrelationID()
+	plaintext, err := BuildCancelOrderRequest(orderID, c.accountBytes(), symbolID, corrID)
 	if err != nil {
-		return nil, fmt.Errorf("resolve client_order_id %q: %w", clientOrderID, err)
+		return nil, err
 	}
-	realID := resolveOrderIDFromLookup(row)
-	if realID == "" {
-		return nil, newOrderError(fmt.Sprintf("unknown client_order_id: %s", clientOrderID), "")
-	}
-	c.mu.Lock()
-	c.localCOIDIndex[clientOrderID] = realID
-	c.mu.Unlock()
-	return c.CancelOrder(ctx, realID, symbol)
+	return c.sendEncrypted(ctx, "cancel", symbolID, plaintext, corrID, "DELETE", strconv.FormatUint(orderID, 10))
 }
 
 // ModifyOrder sends an encrypted modify via `PATCH /api/v1/orders/{id}`.
@@ -448,29 +420,61 @@ func (c *GodarkRestClient) ModifyOrder(ctx context.Context, orderID, symbol stri
 	if err != nil {
 		return nil, err
 	}
-	return c.sendEncrypted(ctx, "modify", uint64(symbolID), plaintext, corrID, "", "PATCH", orderID)
+	return c.sendEncrypted(ctx, "modify", uint64(symbolID), plaintext, corrID, "PATCH", orderID)
 }
 
-// GetOrder fetches a single order row.
-func (c *GodarkRestClient) GetOrder(ctx context.Context, orderID string) (map[string]any, error) {
-	c.mu.RLock()
-	bearer := c.bearer
-	c.mu.RUnlock()
-	if bearer == "" {
-		return nil, newConnectionError("not connected")
+// GetOrder decrypts a private Get Order reply for a venue order id.
+func (c *GodarkRestClient) GetOrder(ctx context.Context, orderID string) (*OrderRow, error) {
+	oid, err := strconv.ParseUint(strings.TrimSpace(orderID), 10, 64)
+	if err != nil || oid == 0 {
+		return nil, fmt.Errorf("GetOrder: order_id must be a non-zero decimal")
 	}
-	return c.http.GetOrder(ctx, bearer, orderID)
+	return c.queryOrder(ctx, oid, "", "")
 }
 
-// GetOrderByClientID fetches the order row indexed by client_order_id.
-func (c *GodarkRestClient) GetOrderByClientID(ctx context.Context, clientOrderID string) (map[string]any, error) {
-	c.mu.RLock()
-	bearer := c.bearer
-	c.mu.RUnlock()
-	if bearer == "" {
-		return nil, newConnectionError("not connected")
+// GetOrderByClientID decrypts Get Order with client_order_id set and order_id unset.
+// clientOrderID is trimmed and must be 1-64 chars of [A-Za-z0-9_-].
+func (c *GodarkRestClient) GetOrderByClientID(ctx context.Context, clientOrderID string) (*OrderRow, error) {
+	coid, err := requireClientOrderID(clientOrderID)
+	if err != nil {
+		return nil, fmt.Errorf("GetOrderByClientID: %w", err)
 	}
-	return c.http.GetOrderByClientOrderID(ctx, bearer, clientOrderID)
+	return c.queryOrder(ctx, 0, coid, "")
+}
+
+func (c *GodarkRestClient) queryOrder(ctx context.Context, orderID uint64, clientOrderID, symbolHint string) (*OrderRow, error) {
+	if err := c.ensureReady(); err != nil {
+		return nil, err
+	}
+	symbolID, err := querySymbolID(c.symbolMap, c.defaultSymbol, symbolHint)
+	if err != nil {
+		return nil, err
+	}
+	corrID := newCorrelationID()
+	plaintext, err := BuildGetOrderRequest(c.accountBytes(), corrID, orderID, clientOrderID)
+	if err != nil {
+		return nil, err
+	}
+	sealed, raw, err := c.sendEncryptedEnvelope(
+		ctx, "get_order", symbolID, plaintext, corrID,
+		restEncRoute{kind: "post_orders"}, nil,
+	)
+	if err != nil {
+		return nil, classifyGetOrderErr(err)
+	}
+	body, err := c.decryptRestPlaintext(raw, sealed)
+	if err != nil {
+		return nil, err
+	}
+	mt, _ := raw["message_type"].(string)
+	if mt == "" {
+		mt = "get_order"
+	}
+	row, err := ParsePrivateGetOrder(mt, body)
+	if err != nil {
+		return nil, classifyGetOrderErr(err)
+	}
+	return row, nil
 }
 
 // GetMe fetches the authenticated user's profile via
@@ -481,13 +485,13 @@ func (c *GodarkRestClient) GetOrderByClientID(ctx context.Context, clientOrderID
 // pubkey the SDK passes to GetBalance and other on-chain endpoints.
 func (c *GodarkRestClient) GetMe(ctx context.Context) (*MeProfile, error) {
 	c.mu.RLock()
-	bearer := c.bearer
+	signer := c.requestSignerLocked()
 	cachedWallet := c.walletAddr
 	c.mu.RUnlock()
-	if bearer == "" {
+	if signer == nil {
 		return nil, newConnectionError("not connected")
 	}
-	data, err := c.http.GetAuthMe(ctx, bearer)
+	data, err := c.http.GetAuthMe(ctx, signer)
 	if err != nil {
 		return nil, err
 	}
@@ -516,16 +520,13 @@ func (c *GodarkRestClient) GetMe(ctx context.Context) (*MeProfile, error) {
 // Calling this also nudges the edge's BalanceWatchService to start
 // streaming shielded-balance pushes for (authenticated user, owner).
 func (c *GodarkRestClient) GetBalance(ctx context.Context, owner string) (*Balance, error) {
-	c.mu.RLock()
-	bearer := c.bearer
-	c.mu.RUnlock()
-	if bearer == "" {
+	if c.requestSigner() == nil {
 		return nil, newConnectionError("not connected")
 	}
 	if strings.TrimSpace(owner) == "" {
 		return nil, errors.New("GetBalance: owner pubkey is required (use GetMyBalance to auto-resolve from /auth/me)")
 	}
-	data, err := c.http.GetShieldedPoolBalances(ctx, bearer, owner)
+	data, err := c.http.GetShieldedPoolBalances(ctx, c.requestSigner(), owner)
 	if err != nil {
 		return nil, err
 	}
@@ -559,13 +560,11 @@ func (c *GodarkRestClient) GetMyBalance(ctx context.Context) (*Balance, error) {
 
 // GetLeverage fetches per-symbol leverage settings via `GET /api/v1/leverage`.
 func (c *GodarkRestClient) GetLeverage(ctx context.Context) (*LeverageSettings, error) {
-	c.mu.RLock()
-	bearer := c.bearer
-	c.mu.RUnlock()
-	if bearer == "" {
+	signer := c.requestSigner()
+	if signer == nil {
 		return nil, newConnectionError("not connected")
 	}
-	raw, err := c.http.GetLeverage(ctx, bearer)
+	raw, err := c.http.GetLeverage(ctx, signer)
 	if err != nil {
 		return nil, err
 	}
@@ -608,6 +607,11 @@ func (c *GodarkRestClient) GetTime(ctx context.Context) (map[string]any, error) 
 // Connect also refreshes the local symbol map and decimal scales from this endpoint.
 func (c *GodarkRestClient) GetInstruments(ctx context.Context) (map[string]any, error) {
 	return c.http.GetInstruments(ctx)
+}
+
+// GetRateLimits calls `GET /api/v1/rate-limits` (public; Connect not required).
+func (c *GodarkRestClient) GetRateLimits(ctx context.Context) (map[string]any, error) {
+	return c.http.GetRateLimits(ctx)
 }
 
 func (c *GodarkRestClient) refreshInstruments(ctx context.Context) error {
@@ -665,15 +669,15 @@ func (c *GodarkRestClient) GetPositions(ctx context.Context) (*PositionsSnapshot
 }
 
 // GetAccount returns live account margin via encrypted POST /api/v1/account.
-func (c *GodarkRestClient) GetAccount(ctx context.Context) (*AccountMarginUpdate, error) {
+func (c *GodarkRestClient) GetAccount(ctx context.Context) (*AccountSummaryUpdate, error) {
 	variant, err := c.snapshotRPC(ctx, "get_account", BuildGetAccountRequest, "/api/v1/account")
 	if err != nil {
 		return nil, err
 	}
-	if (variant.Kind != "account_margin_update" && variant.Kind != "account_update") || variant.AccountMargin == nil {
-		return nil, newOrderError(fmt.Sprintf("expected account_margin_update, got %s", variant.Kind), "")
+	if variant.Kind != "account_summary_update" || variant.AccountSummary == nil {
+		return nil, newOrderError(fmt.Sprintf("expected account_summary_update, got %s", variant.Kind), "")
 	}
-	return variant.AccountMargin, nil
+	return variant.AccountSummary, nil
 }
 
 // MassQuote performs bulk cancel-replace via encrypted POST /api/v1/orders/massQuote.
@@ -694,7 +698,7 @@ func (c *GodarkRestClient) MassQuote(ctx context.Context, symbol string, legs []
 	if err != nil {
 		return nil, err
 	}
-	sealed, raw, err := c.sendEncryptedEnvelope(ctx, "mass_quote", uint64(symbolID), plaintext, corrID, restEncRoute{kind: "post_path", postPath: "/api/v1/orders/massQuote"}, "", nil)
+	sealed, raw, err := c.sendEncryptedEnvelope(ctx, "mass_quote", uint64(symbolID), plaintext, corrID, restEncRoute{kind: "post_path", postPath: "/api/v1/orders/massQuote"}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -715,7 +719,7 @@ func (c *GodarkRestClient) BatchCancel(ctx context.Context, symbol string, order
 	if err != nil {
 		return nil, err
 	}
-	sealed, raw, err := c.sendEncryptedEnvelope(ctx, "batch_cancel", uint64(symbolID), plaintext, corrID, restEncRoute{kind: "post_orders"}, "", nil)
+	sealed, raw, err := c.sendEncryptedEnvelope(ctx, "batch_cancel", uint64(symbolID), plaintext, corrID, restEncRoute{kind: "post_orders"}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -740,7 +744,7 @@ func (c *GodarkRestClient) BatchModify(ctx context.Context, symbol string, legs 
 	if err != nil {
 		return nil, err
 	}
-	sealed, raw, err := c.sendEncryptedEnvelope(ctx, "batch_modify", uint64(symbolID), plaintext, corrID, restEncRoute{kind: "post_orders"}, "", nil)
+	sealed, raw, err := c.sendEncryptedEnvelope(ctx, "batch_modify", uint64(symbolID), plaintext, corrID, restEncRoute{kind: "post_orders"}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -769,7 +773,7 @@ func (c *GodarkRestClient) UpdateLeverage(ctx context.Context, symbol string, le
 		return nil, err
 	}
 
-	sealed, raw, err := c.sendEncryptedEnvelope(ctx, "update_leverage", uint64(symbolID), plaintext, corrID, restEncRoute{kind: "post_leverage"}, "", &lev)
+	sealed, raw, err := c.sendEncryptedEnvelope(ctx, "update_leverage", uint64(symbolID), plaintext, corrID, restEncRoute{kind: "post_leverage"}, &lev)
 	if err != nil {
 		return nil, err
 	}
@@ -778,7 +782,7 @@ func (c *GodarkRestClient) UpdateLeverage(ctx context.Context, symbol string, le
 
 // AwaitTerminalStatus polls GetOrder until the order reaches one of
 // `FILLED`, `CANCELLED`, `REJECTED`, or times out.
-func (c *GodarkRestClient) AwaitTerminalStatus(ctx context.Context, orderID string, timeout, pollInterval time.Duration) (map[string]any, error) {
+func (c *GodarkRestClient) AwaitTerminalStatus(ctx context.Context, orderID string, timeout, pollInterval time.Duration) (*OrderRow, error) {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
@@ -794,8 +798,7 @@ func (c *GodarkRestClient) AwaitTerminalStatus(ctx context.Context, orderID stri
 		if err != nil {
 			return nil, err
 		}
-		st, _ := row["status"].(string)
-		if _, ok := terminal[strings.ToUpper(st)]; ok {
+		if _, ok := terminal[strings.ToUpper(string(row.Status))]; ok {
 			return row, nil
 		}
 		select {
@@ -862,7 +865,6 @@ func (c *GodarkRestClient) sendEncryptedEnvelope(
 	symbolID uint64,
 	plaintext, correlationID []byte,
 	route restEncRoute,
-	clientOrderID string,
 	headerLeverage *int,
 ) (*hpke.SealedSession, map[string]any, error) {
 	account := c.accountBytes()
@@ -899,35 +901,30 @@ func (c *GodarkRestClient) sendEncryptedEnvelope(
 		"encapped_key":   base64.StdEncoding.EncodeToString(encapped),
 		"request_id":     requestID,
 	}
-	if clientOrderID != "" {
-		payload["client_order_id"] = clientOrderID
-	}
 
-	c.mu.RLock()
-	bearer := c.bearer
-	c.mu.RUnlock()
+	signer := c.requestSigner()
 
 	var raw map[string]any
 	switch route.kind {
 	case "post_orders":
-		raw, err = c.http.PostOrdersEncrypted(ctx, bearer, payload)
+		raw, err = c.http.PostOrdersEncrypted(ctx, signer, payload)
 	case "post_leverage":
-		raw, err = c.http.PostLeverageEncrypted(ctx, bearer, payload)
+		raw, err = c.http.PostLeverageEncrypted(ctx, signer, payload)
 	case "post_path":
 		if route.postPath == "" {
 			return nil, nil, errors.New("post_path route requires postPath")
 		}
-		raw, err = c.http.PostEncrypted(ctx, bearer, route.postPath, payload)
+		raw, err = c.http.PostEncrypted(ctx, signer, route.postPath, payload)
 	case "delete":
 		if route.orderID == "" {
 			return nil, nil, errors.New("delete route requires orderID")
 		}
-		raw, err = c.http.DeleteOrderEncrypted(ctx, bearer, route.orderID, payload)
+		raw, err = c.http.DeleteOrderEncrypted(ctx, signer, route.orderID, payload)
 	case "patch":
 		if route.orderID == "" {
 			return nil, nil, errors.New("patch route requires orderID")
 		}
-		raw, err = c.http.PatchOrderEncrypted(ctx, bearer, route.orderID, payload)
+		raw, err = c.http.PatchOrderEncrypted(ctx, signer, route.orderID, payload)
 	default:
 		return nil, nil, fmt.Errorf("unsupported encrypted route: %q", route.kind)
 	}
@@ -937,7 +934,7 @@ func (c *GodarkRestClient) sendEncryptedEnvelope(
 	return sealed, raw, nil
 }
 
-func (c *GodarkRestClient) sendEncrypted(ctx context.Context, requestType string, symbolID uint64, plaintext, correlationID []byte, clientOrderID string, httpMethod, pathOrderID string) (*OrderAck, error) {
+func (c *GodarkRestClient) sendEncrypted(ctx context.Context, requestType string, symbolID uint64, plaintext, correlationID []byte, httpMethod, pathOrderID string) (*OrderAck, error) {
 	route := restEncRoute{kind: "post_orders"}
 	switch httpMethod {
 	case "POST":
@@ -951,7 +948,7 @@ func (c *GodarkRestClient) sendEncrypted(ctx context.Context, requestType string
 	default:
 		return nil, fmt.Errorf("unsupported HTTP method: %q", httpMethod)
 	}
-	sealed, raw, err := c.sendEncryptedEnvelope(ctx, requestType, symbolID, plaintext, correlationID, route, clientOrderID, nil)
+	sealed, raw, err := c.sendEncryptedEnvelope(ctx, requestType, symbolID, plaintext, correlationID, route, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -969,19 +966,13 @@ func (c *GodarkRestClient) snapshotRPC(
 	if err != nil {
 		return nil, err
 	}
-	headerSymbolID, ok := c.symbolMap["BTC-USDC-PERP"]
-	if !ok {
-		for _, id := range c.symbolMap {
-			headerSymbolID = id
-			break
-		}
-		if headerSymbolID == 0 {
-			headerSymbolID = 1
-		}
+	headerSymbolID, err := querySymbolID(c.symbolMap, c.defaultSymbol, "")
+	if err != nil {
+		return nil, err
 	}
 	sealed, raw, err := c.sendEncryptedEnvelope(
-		ctx, requestType, uint64(headerSymbolID), plaintext, corrID,
-		restEncRoute{kind: "post_path", postPath: path}, "", nil,
+		ctx, requestType, headerSymbolID, plaintext, corrID,
+		restEncRoute{kind: "post_path", postPath: path}, nil,
 	)
 	if err != nil {
 		return nil, err
@@ -999,8 +990,8 @@ func (c *GodarkRestClient) parseAck(raw map[string]any, sealed *hpke.SealedSessi
 		}
 		return c.decryptRestAck(raw, sealed)
 	}
-	if v, ok := raw["success"].(bool); ok && !v {
-		ec, _ := raw["error_code"].(string)
+	if v, ok := raw["success"].(bool); (ok && !v) || ackHasErrorCode(raw["error_code"]) {
+		ec := stringValue(raw["error_code"])
 		reason, _ := raw["error"].(string)
 		if reason == "" {
 			reason = "order rejected"
@@ -1089,18 +1080,10 @@ func (c *GodarkRestClient) parseMassQuoteREST(raw map[string]any, sealed *hpke.S
 		return nil, err
 	}
 	if !ok {
-		na, isAck, err := ParseNodeResponseAck(pt)
-		if err != nil {
-			return nil, err
-		}
-		if isAck && !na.Success {
-			code := ""
-			if na.ErrorCode != nil {
-				code = strconv.FormatUint(uint64(*na.ErrorCode), 10)
-			}
-			return nil, MakeOrderErrorFromJSON(na.RejectText, code)
-		}
-		return nil, newOrderError("expected mass_quote_ack inside encrypted REST body", "")
+		return nil, unexpectedBatchReply(pt, "expected mass_quote_ack inside encrypted REST body")
+	}
+	if err := requestRejectErr(ack.ErrorCode, ack.RejectText); err != nil {
+		return nil, err
 	}
 	return ack, nil
 }
@@ -1115,18 +1098,10 @@ func (c *GodarkRestClient) parseBatchCancelREST(raw map[string]any, sealed *hpke
 		return nil, err
 	}
 	if !ok {
-		na, isAck, err := ParseNodeResponseAck(pt)
-		if err != nil {
-			return nil, err
-		}
-		if isAck && !na.Success {
-			code := ""
-			if na.ErrorCode != nil {
-				code = strconv.FormatUint(uint64(*na.ErrorCode), 10)
-			}
-			return nil, MakeOrderErrorFromJSON(na.RejectText, code)
-		}
-		return nil, newOrderError("expected batch_cancel_ack inside encrypted REST body", "")
+		return nil, unexpectedBatchReply(pt, "expected batch_cancel_ack inside encrypted REST body")
+	}
+	if err := requestRejectErr(ack.ErrorCode, ack.RejectText); err != nil {
+		return nil, err
 	}
 	return ack, nil
 }
@@ -1141,18 +1116,10 @@ func (c *GodarkRestClient) parseBatchModifyREST(raw map[string]any, sealed *hpke
 		return nil, err
 	}
 	if !ok {
-		na, isAck, err := ParseNodeResponseAck(pt)
-		if err != nil {
-			return nil, err
-		}
-		if isAck && !na.Success {
-			code := ""
-			if na.ErrorCode != nil {
-				code = strconv.FormatUint(uint64(*na.ErrorCode), 10)
-			}
-			return nil, MakeOrderErrorFromJSON(na.RejectText, code)
-		}
-		return nil, newOrderError("expected batch_modify_ack inside encrypted REST body", "")
+		return nil, unexpectedBatchReply(pt, "expected batch_modify_ack inside encrypted REST body")
+	}
+	if err := requestRejectErr(ack.ErrorCode, ack.RejectText); err != nil {
+		return nil, err
 	}
 	return ack, nil
 }
@@ -1178,27 +1145,17 @@ func hasEncrypted(raw map[string]any) bool {
 	return false
 }
 
-func resolveOrderIDFromLookup(row map[string]any) string {
-	if id, _ := row["order_id"].(string); id != "" {
-		return id
-	}
-	if id, _ := row["orderId"].(string); id != "" {
-		return id
-	}
-	return ""
-}
-
 func (c *GodarkRestClient) ensureReady() error {
 	c.mu.RLock()
-	bearer := c.bearer
+	connected := c.connected
 	account := c.account
 	hpkePin := c.hpkePinHex
 	c.mu.RUnlock()
-	if bearer == "" {
-		return newConnectionError("not connected: call Connect first")
+	if !connected {
+		return newNotSentError("not connected: call Connect first")
 	}
 	if account == "" {
-		return newConnectionError("not authenticated")
+		return newNotSentError("not authenticated")
 	}
 	if strings.TrimSpace(hpkePin) == "" {
 		return newSessionError("HPKE static public key unset; set HpkeStaticPublicKeyHex or GDX_HPKE_STATIC_PUBLIC_KEY")

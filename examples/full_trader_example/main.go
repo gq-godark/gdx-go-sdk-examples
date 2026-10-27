@@ -3,14 +3,16 @@
 // Demonstrates:
 //
 //  1. Load credentials from `.env` / environment.
-//  2. Connect: REST access token, then WebSocket login and HPKE.
+//  2. Connect: Ed25519-signed WebSocket login, then HPKE.
 //  3. Wire up channel-first push receivers (order / position / health / etc.).
 //  4. Subscribe to the private order + position channels.
 //  5. Place, modify, and cancel orders. Prices and sizes are decimal strings.
 //     SlippageBps is only for MARKET and STOP_MARKET. PEG is incompatible
-//     with post-only. ClientOrderID is registered only after a successful
-//     WebSocket place and only when POST /orders/_register_coid returns 200.
-//  6. Drain queued updates between actions.
+//     with post-only. ClientOrderID is sealed inside the encrypted place.
+//     The sequencer owns the live mapping. There is no _register_coid.
+//     Prices are rounded to the instrument tick_size.
+//  6. Drain queued updates between actions. Disconnect does not cancel
+//     resting orders, so the example cancels its own orders.
 //  7. Print a session summary including per-stream counts.
 //  8. Clean disconnect.
 //
@@ -91,14 +93,12 @@ func main() {
 		cfg.APIKey = legacyKey
 	} else {
 		apiKeyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
-		apiSecret := envloader.First("GODARK_API_SECRET", "GDX_API_SECRET")
-		passphrase := envloader.First("GODARK_PASSPHRASE", "GDX_PASSPHRASE")
-		if apiKeyID == "" || apiSecret == "" || passphrase == "" {
-			log.Fatal("Missing credentials. Set GODARK_API_KEY_ID, GODARK_API_SECRET and GODARK_PASSPHRASE or legacy GODARK_API_KEY.")
+		privateKey := envloader.PrivateKey()
+		if apiKeyID == "" || privateKey == "" {
+			log.Fatal("Missing credentials. Set GODARK_API_KEY_ID and GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH), or legacy GODARK_API_KEY.")
 		}
 		cfg.APIKeyID = apiKeyID
-		cfg.APISecret = apiSecret
-		cfg.Passphrase = passphrase
+		cfg.PrivateKey = privateKey
 	}
 
 	client, err := godark.NewClient(cfg)
@@ -180,15 +180,16 @@ func main() {
 		Account:    cfg.Account,
 		APIKey:     cfg.APIKey,
 		APIKeyID:   cfg.APIKeyID,
-		APISecret:  cfg.APISecret,
-		Passphrase: cfg.Passphrase,
+		PrivateKey: cfg.PrivateKey,
 	}
-	var oi []map[string]any
-	if rest, restErr := godark.NewRestClient(restCfg); restErr != nil {
+	rest, restErr := godark.NewRestClient(restCfg)
+	if restErr != nil {
 		fmt.Fprintf(os.Stderr, "REST client: %v\n", restErr)
 		exitCode = 1
 		return
-	} else if rows, oiErr := rest.GetOpenInterest(ctx); oiErr == nil {
+	}
+	var oi []map[string]any
+	if rows, oiErr := rest.GetOpenInterest(ctx); oiErr == nil {
 		oi = rows
 	}
 	mark, markErr := envloader.ResolveMark(lastBtcMark, oi)
@@ -197,9 +198,21 @@ func main() {
 		exitCode = 1
 		return
 	}
-	fmt.Printf("live mark=%.4f\n", mark)
+	instruments, err := rest.GetInstruments(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "GetInstruments: %v\n", err)
+		exitCode = 1
+		return
+	}
+	tick, err := envloader.InstrumentTick(instruments, symbol)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tick: %v\n", err)
+		exitCode = 1
+		return
+	}
+	fmt.Printf("live mark=%.4f tick=%g\n", mark, tick.Size)
 
-	buyPx, err := envloader.PostOnlyBuy(mark, 0)
+	buyPx, err := envloader.PostOnlyBuy(mark, 0, tick)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "buy price: %v\n", err)
 		exitCode = 1
@@ -228,7 +241,7 @@ func main() {
 	}
 	drainOrderUpdates(client, "after BUY")
 
-	modifyPx, err := envloader.PostOnlyBuy(mark, 1)
+	modifyPx, err := envloader.PostOnlyBuy(mark, 1, tick)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "modify price: %v\n", err)
 		exitCode = 1
@@ -248,7 +261,7 @@ func main() {
 	// A market IOC can fill and leave a position. This sample does not send one.
 	fmt.Println("Skipping market IOC so the sample does not open a position.")
 
-	sellPx, err := envloader.PostOnlySell(mark)
+	sellPx, err := envloader.PostOnlySell(mark, tick)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sell price: %v\n", err)
 		exitCode = 1
@@ -291,7 +304,7 @@ func main() {
 	offsets := []float64{0, 10, 20}
 	ladder := make([]godark.MassQuoteLegInput, 0, len(offsets))
 	for _, extra := range offsets {
-		px, pxErr := envloader.PostOnlyBuy(mark, extra)
+		px, pxErr := envloader.PostOnlyBuy(mark, extra, tick)
 		if pxErr != nil {
 			fmt.Fprintf(os.Stderr, "ladder price: %v\n", pxErr)
 			exitCode = 1
@@ -355,7 +368,7 @@ func main() {
 	}
 
 	// Second post-only quote, further below the mark, cancelled with BatchCancel.
-	restPx, err := envloader.PostOnlyBuy(mark, 40)
+	restPx, err := envloader.PostOnlyBuy(mark, 40, tick)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "quote price: %v\n", err)
 		exitCode = 1
@@ -478,8 +491,20 @@ func drainOrderUpdates(c *godark.GodarkClient, label string) {
 			if u.PostOnly {
 				badges += "  post_only=true"
 			}
-			fmt.Printf("ORDER  %s  id=%s  status=%s  filled=%s  remaining=%s%s\n",
-				u.UpdateType, u.OrderID, u.Status, u.FilledQty, u.RemainingQty, badges)
+			// Price stays the submitted limit. AvgFillPrice is execution VWAP.
+			// Print the exact decimal strings only when the venue sent them.
+			// A negative TradingFee is a maker rebate.
+			if u.AvgFillPrice != "" {
+				badges += fmt.Sprintf("  AvgFillPrice=%s", u.AvgFillPrice)
+			}
+			if u.TradingFee != "" {
+				badges += fmt.Sprintf("  TradingFee=%s", u.TradingFee)
+			}
+			if u.RealizedPnl != "" {
+				badges += fmt.Sprintf("  RealizedPnl=%s", u.RealizedPnl)
+			}
+			fmt.Printf("ORDER  %s  id=%s  status=%s  price=%s  filled=%s  remaining=%s%s\n",
+				u.UpdateType, u.OrderID, u.Status, u.Price, u.FilledQty, u.RemainingQty, badges)
 		default:
 			if count > 0 {
 				fmt.Printf("  (%d order update(s) %s)\n", count, label)

@@ -23,7 +23,7 @@ import (
 )
 
 // DemoQuantity is the largest size the trading examples place (4 dp).
-const DemoQuantity = "0.001"
+const DemoQuantity = "0.01"
 
 var (
 	osPresent     map[string]struct{}
@@ -242,45 +242,77 @@ func asFloat(v any) (float64, bool) {
 // just for the type switch. The default decoder yields float64.
 type jsonNumber interface{ Float64() (float64, error) }
 
-// PostOnlySell is a 0.5-tick limit at least 500 above mark (1 decimal).
-func PostOnlySell(mark float64) (string, error) {
-	if mark <= 0 || math.IsNaN(mark) || math.IsInf(mark, 0) {
-		return "", errors.New("mark must be positive")
+// PrivateKey returns the Ed25519 PKCS#8 PEM text or file path from
+// GODARK_/GDX_PRIVATE_KEY, else GODARK_/GDX_PRIVATE_KEY_PATH. The SDK
+// accepts either form.
+func PrivateKey() string {
+	if v := First("GODARK_PRIVATE_KEY", "GDX_PRIVATE_KEY"); v != "" {
+		return v
 	}
-	px := alignUp(mark + 500)
-	if px < mark+500 {
-		px += 0.5
-	}
-	return strconv.FormatFloat(px, 'f', 1, 64), nil
+	return First("GODARK_PRIVATE_KEY_PATH", "GDX_PRIVATE_KEY_PATH")
 }
 
-// PostOnlyBuy is a 0.5-tick limit at least 500 below mark. extraBelow pushes
-// further down so stacked quote legs do not share a price.
-func PostOnlyBuy(mark, extraBelow float64) (string, error) {
+// Tick is an instrument price grid. Admission rejects a price that is not a
+// multiple of Size.
+type Tick struct {
+	Size     float64
+	Decimals int
+}
+
+// InstrumentTick reads tick_size and price_decimals for symbol from a
+// GetInstruments payload (localnet BTC 0.5, ETH 0.05, SOL 0.01).
+func InstrumentTick(instruments map[string]any, symbol string) (Tick, error) {
+	rows, _ := instruments["instruments"].([]any)
+	for _, raw := range rows {
+		row, _ := raw.(map[string]any)
+		if row == nil || row["symbol"] != symbol {
+			continue
+		}
+		size, ok := asFloat(row["tick_size"])
+		if !ok || size <= 0 {
+			return Tick{}, fmt.Errorf("%s has no tick_size", symbol)
+		}
+		decimals := 0
+		if _, frac, ok := strings.Cut(strconv.FormatFloat(size, 'f', -1, 64), "."); ok {
+			decimals = len(frac)
+		}
+		if pd, ok := asFloat(row["price_decimals"]); ok && int(pd) > decimals {
+			decimals = int(pd)
+		}
+		return Tick{Size: size, Decimals: decimals}, nil
+	}
+	return Tick{}, fmt.Errorf("%s is not in GET /api/v1/instruments", symbol)
+}
+
+// PostOnlySell is a tick-aligned limit at least 500 above mark.
+func PostOnlySell(mark float64, tick Tick) (string, error) {
 	if mark <= 0 || math.IsNaN(mark) || math.IsInf(mark, 0) {
 		return "", errors.New("mark must be positive")
+	}
+	if tick.Size <= 0 {
+		return "", errors.New("tick size must be positive")
+	}
+	px := math.Ceil((mark+500)/tick.Size-1e-9) * tick.Size
+	return strconv.FormatFloat(px, 'f', tick.Decimals, 64), nil
+}
+
+// PostOnlyBuy is a tick-aligned limit at least 500 below mark. extraBelow
+// pushes further down so stacked quote legs do not share a price.
+func PostOnlyBuy(mark, extraBelow float64, tick Tick) (string, error) {
+	if mark <= 0 || math.IsNaN(mark) || math.IsInf(mark, 0) {
+		return "", errors.New("mark must be positive")
+	}
+	if tick.Size <= 0 {
+		return "", errors.New("tick size must be positive")
 	}
 	if extraBelow < 0 {
 		extraBelow = 0
 	}
-	px := alignDown(mark - 500 - extraBelow)
-	if px > mark-500 {
-		px -= 0.5
-	}
+	px := math.Floor((mark-500-extraBelow)/tick.Size+1e-9) * tick.Size
 	if px <= 0 {
 		return "", errors.New("buy price is non-positive")
 	}
-	return strconv.FormatFloat(px, 'f', 1, 64), nil
-}
-
-func alignUp(px float64) float64 {
-	const tick = 0.5
-	return math.Ceil(px/tick-1e-9) * tick
-}
-
-func alignDown(px float64) float64 {
-	const tick = 0.5
-	return math.Floor(px/tick+1e-9) * tick
+	return strconv.FormatFloat(px, 'f', tick.Decimals, 64), nil
 }
 
 // PrintOrderError formats a godark.OrderError so the symbolic reject reason

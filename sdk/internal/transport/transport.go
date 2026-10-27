@@ -28,6 +28,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -88,6 +89,16 @@ func (c *Config) useDocsWire() bool { return !c.LegacyWire }
 // Message is the normalized inbound message envelope handled by the client.
 type Message = map[string]any
 
+var (
+	// ErrNotConnected means the frame was not written: no live socket.
+	ErrNotConnected = errors.New("not connected")
+	// ErrClosed means the socket closed after the frame was written and
+	// before its reply arrived.
+	ErrClosed = errors.New("transport closed while awaiting ack")
+	// ErrCommandTimeout means no reply arrived within CommandTimeout.
+	ErrCommandTimeout = errors.New("command timed out")
+)
+
 // Handlers are the callbacks the client registers for unsolicited frames.
 type Handlers struct {
 	OnAuthResult         func(Message)
@@ -111,6 +122,10 @@ type Transport struct {
 	conn      *websocket.Conn
 	connected bool
 	closed    bool
+
+	// writeMu serializes every frame write (commands, heartbeat ping, and
+	// pong replies to edge pings).
+	writeMu sync.Mutex
 
 	// Command waiters.
 	//
@@ -249,13 +264,22 @@ func (t *Transport) SendBinary(ctx context.Context, payload []byte) error {
 	connected := t.connected
 	t.mu.Unlock()
 	if conn == nil || !connected {
-		return errors.New("not connected")
+		return ErrNotConnected
 	}
-	if err := conn.Write(ctx, websocket.MessageBinary, payload); err != nil {
+	if err := t.writeFrame(ctx, conn, websocket.MessageBinary, payload); err != nil {
 		t.handleWriteError(ctx, conn, err)
 		return err
 	}
 	return nil
+}
+
+func (t *Transport) writeFrame(ctx context.Context, conn *websocket.Conn, typ websocket.MessageType, payload []byte) error {
+	if conn == nil {
+		return ErrNotConnected
+	}
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	return conn.Write(ctx, typ, payload)
 }
 
 // SendJSON serializes obj and writes it as a single WebSocket text frame.
@@ -265,13 +289,13 @@ func (t *Transport) SendJSON(ctx context.Context, obj any) error {
 	connected := t.connected
 	t.mu.Unlock()
 	if conn == nil || !connected {
-		return errors.New("not connected")
+		return ErrNotConnected
 	}
 	b, err := json.Marshal(obj)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+	if err := t.writeFrame(ctx, conn, websocket.MessageText, b); err != nil {
 		t.handleWriteError(ctx, conn, err)
 		return err
 	}
@@ -438,10 +462,10 @@ func (t *Transport) awaitWaiter(ctx context.Context, waiter chan Message) (Messa
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-timer.C:
-		return nil, fmt.Errorf("command timed out after %s", timeout)
+		return nil, fmt.Errorf("%w after %s", ErrCommandTimeout, timeout)
 	case msg, ok := <-waiter:
 		if !ok {
-			return nil, errors.New("transport closed while awaiting ack")
+			return nil, ErrClosed
 		}
 		return msg, nil
 	}
@@ -507,6 +531,25 @@ func (t *Transport) SendSubscribe(ctx context.Context, channels []string, op str
 // Authenticate sends the login op and waits for the auth_result frame. Returns
 // the parsed auth_result Message (with `account`, `session_id`, etc.).
 func (t *Transport) Authenticate(ctx context.Context, apiKey string) (Message, error) {
+	return t.authenticatePayload(ctx, t.loginPayload(map[string]any{"token": apiKey}))
+}
+
+func (t *Transport) AuthenticateSigned(ctx context.Context, apiKey string, timestampMs int64, signature string) (Message, error) {
+	return t.authenticatePayload(ctx, t.loginPayload(map[string]any{
+		"api_key":   apiKey,
+		"timestamp": timestampMs,
+		"signature": signature,
+	}))
+}
+
+func (t *Transport) loginPayload(args map[string]any) any {
+	if t.use {
+		return map[string]any{"id": newWireID(), "op": "login", "args": args}
+	}
+	return map[string]any{"type": "auth", "data": args}
+}
+
+func (t *Transport) authenticatePayload(ctx context.Context, payload any) (Message, error) {
 	result := make(chan Message, 1)
 	t.mu.Lock()
 	prev := t.handler.OnAuthResult
@@ -517,23 +560,11 @@ func (t *Transport) Authenticate(ctx context.Context, apiKey string) (Message, e
 		}
 	}
 	t.mu.Unlock()
-
 	defer func() {
 		t.mu.Lock()
 		t.handler.OnAuthResult = prev
 		t.mu.Unlock()
 	}()
-
-	var payload any
-	if t.use {
-		payload = map[string]any{
-			"id":   newWireID(),
-			"op":   "login",
-			"args": map[string]any{"token": apiKey},
-		}
-	} else {
-		payload = map[string]any{"type": "auth", "data": map[string]any{"token": apiKey}}
-	}
 	if err := t.SendJSON(ctx, payload); err != nil {
 		return nil, err
 	}
@@ -566,30 +597,38 @@ func (t *Transport) ResolveCommand(msg Message) bool {
 }
 
 // resolveLocked routes a response to its waiter by correlation id, then wire
-// id, then the serialized single slot. Callers must hold pendingMu.
+// id, then the serialized single slot. A reply that carries a correlation id
+// only completes the waiter with that id: a late reply for another command
+// is dropped. Callers must hold pendingMu.
 func (t *Transport) resolveLocked(msg Message) bool {
-	if corr := correlationKey(msg["correlation_id"]); corr != "" {
+	rawCorr := msg["correlation_id"]
+	corr := correlationKey(rawCorr)
+	if corr != "" {
 		if ch, ok := t.byCorr[corr]; ok {
-			t.forgetLocked(ch)
-			select {
-			case ch <- msg:
-				return true
-			default:
-				return true
+			t.deliverLocked(ch, msg)
+			return true
+		}
+		// float64 JSON numbers cannot hold 128 bits; match on the rounded value.
+		if f, ok := rawCorr.(float64); ok {
+			for key, ch := range t.byCorr {
+				if correlationKeyAsFloat(key) == f {
+					t.deliverLocked(ch, msg)
+					return true
+				}
 			}
 		}
 	}
 	if wireID, _ := msg["wire_id"].(string); wireID != "" {
 		if ch, ok := t.byWireID[wireID]; ok {
-			t.forgetLocked(ch)
-			select {
-			case ch <- msg:
-				return true
-			default:
-				return true
-			}
+			t.deliverLocked(ch, msg)
+			return true
 		}
 	}
+	if corr != "" {
+		return false
+	}
+	// No correlation id on the reply: only the unkeyed single slot may take
+	// it. A keyed waiter never completes on an uncorrelated reply.
 	if t.pending != nil {
 		select {
 		case t.pending <- msg:
@@ -599,6 +638,23 @@ func (t *Transport) resolveLocked(msg Message) bool {
 		}
 	}
 	return false
+}
+
+func (t *Transport) deliverLocked(ch chan Message, msg Message) {
+	t.forgetLocked(ch)
+	select {
+	case ch <- msg:
+	default:
+	}
+}
+
+func correlationKeyAsFloat(key string) float64 {
+	n, ok := new(big.Int).SetString(key, 16)
+	if !ok {
+		return -1
+	}
+	f, _ := new(big.Float).SetInt(n).Float64()
+	return f
 }
 
 // forgetLocked removes ch from both keyed waiter maps. Callers hold pendingMu.
@@ -624,9 +680,15 @@ func correlationKey(v any) string {
 	switch value := v.(type) {
 	case string:
 		s = value
+	case json.Number:
+		s = value.String()
 	case float64:
-		s = fmt.Sprintf("%.0f", value)
+		s = big.NewFloat(value).Text('f', 0)
 	case uint64:
+		s = fmt.Sprintf("%d", value)
+	case int64:
+		s = fmt.Sprintf("%d", value)
+	case int:
 		s = fmt.Sprintf("%d", value)
 	default:
 		return ""
@@ -676,6 +738,13 @@ func isHex(s string) bool {
 		}
 	}
 	return true
+}
+
+// FailInFlightCommands fails command waiters and leaves the socket open.
+// Rekey uses this so a place that was already written becomes an unknown
+// outcome and runs one Get Order after the new session is up.
+func (t *Transport) FailInFlightCommands() {
+	t.rejectPending(errors.New("rekey invalidated in-flight command"))
 }
 
 // rejectPending fails any in-flight command/subscribe waiter with err.
@@ -776,7 +845,25 @@ func (t *Transport) recvLoop(ctx context.Context, conn *websocket.Conn, cancel c
 		if err := json.Unmarshal(raw, &msg); err != nil {
 			continue
 		}
+		if op, _ := msg["op"].(string); op == "ping" {
+			t.replyPong(ctx, conn, msg["id"])
+			continue
+		}
 		t.dispatch(normalizeInboundMessage(msg))
+	}
+}
+
+// replyPong answers an edge `{"id":..,"op":"ping"}` with `{"op":"pong","id":..}`.
+// gdx-edge closes a socket that does not answer its idle ping.
+func (t *Transport) replyPong(ctx context.Context, conn *websocket.Conn, id any) {
+	b, err := json.Marshal(map[string]any{"op": "pong", "id": id})
+	if err != nil {
+		return
+	}
+	pongCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := t.writeFrame(pongCtx, conn, websocket.MessageText, b); err != nil && ctx.Err() == nil {
+		t.closeForWriteFailure(conn)
 	}
 }
 
@@ -911,7 +998,7 @@ func (t *Transport) dispatch(msg Message) {
 	}
 
 	switch msgType {
-	case "funding_rate_snapshot", "volume_snapshot", "open_interest_snapshot":
+	case "funding_rate_snapshot", "volume_snapshot", "open_interest_snapshot", "account_update":
 		if t.handler.OnPublicMessage != nil {
 			t.handler.OnPublicMessage(msg)
 		}
@@ -1017,7 +1104,7 @@ func (t *Transport) heartbeatLoop(ctx context.Context, conn *websocket.Conn) {
 			}
 
 			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := sendJSONOnConn(pingCtx, conn, payload)
+			err := t.sendJSONOnConn(pingCtx, conn, payload)
 			cancel()
 			if err != nil {
 				// Write half gone (or ping timed out) while read may still be
@@ -1031,15 +1118,12 @@ func (t *Transport) heartbeatLoop(ctx context.Context, conn *websocket.Conn) {
 	}
 }
 
-func sendJSONOnConn(ctx context.Context, conn *websocket.Conn, obj any) error {
-	if conn == nil {
-		return errors.New("not connected")
-	}
+func (t *Transport) sendJSONOnConn(ctx context.Context, conn *websocket.Conn, obj any) error {
 	b, err := json.Marshal(obj)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	return conn.Write(ctx, websocket.MessageText, b)
+	return t.writeFrame(ctx, conn, websocket.MessageText, b)
 }
 
 func (t *Transport) afterDisconnect(conn *websocket.Conn, cancel context.CancelFunc) {
@@ -1102,11 +1186,16 @@ func normalizeInboundMessage(msg Message) Message {
 			if errText == "" {
 				errText = "authentication failed"
 			}
-			return Message{
+			out := Message{
 				"type":    "auth_result",
 				"success": false,
 				"error":   errText,
+				"code":    code,
 			}
+			if d, ok := retryAfterFromData(data); ok {
+				out["retry_after"] = d
+			}
+			return out
 		}
 		if data != nil {
 			out := Message{
@@ -1115,7 +1204,7 @@ func normalizeInboundMessage(msg Message) Message {
 			}
 			for _, k := range []string{
 				"account", "user_uuid", "account_id", "session_id",
-				"token_expires_at", "cancel_on_disconnect", "conn_id",
+				"token_expires_at", "conn_id",
 			} {
 				if v, ok := data[k]; ok {
 					out[k] = v
@@ -1176,7 +1265,17 @@ func normalizeInboundMessage(msg Message) Message {
 		return Message{"type": "ack", "success": true}
 
 	case op == "order.place" || op == "order.cancel" || op == "order.modify" ||
-		op == "order.mass_quote" || op == "order.batch_cancel" || op == "order.batch_modify":
+		op == "order.mass_quote" || op == "order.batch_cancel" || op == "order.batch_modify" ||
+		op == "order.encrypted":
+		// Edge replies to a binary encrypted order echo op order.encrypted
+		// with id = the decimal header correlation id.
+		var corr any
+		if data != nil {
+			corr = data["correlation_id"]
+		}
+		if corr == nil && op == "order.encrypted" && wireID != "" && isAllDigits(wireID) {
+			corr = wireID
+		}
 		if code != 0 {
 			errText := message
 			if errText == "" {
@@ -1184,7 +1283,18 @@ func normalizeInboundMessage(msg Message) Message {
 			}
 			// wire_id lets a concurrent command's error route to its waiter
 			// even when the edge omits the header correlation id on rejects.
-			return Message{"type": "error", "message": errText, "wire_id": wireID}
+			out := Message{"type": "error", "message": errText, "wire_id": wireID}
+			if corr != nil {
+				out["correlation_id"] = corr
+			}
+			if ec := stringFromAny(msg["error_code"]); ec != "" {
+				out["error_code"] = ec
+			} else if data != nil {
+				if ec := stringFromAny(data["error_code"]); ec != "" {
+					out["error_code"] = ec
+				}
+			}
+			return out
 		}
 		if data == nil {
 			return Message{"type": "error", "message": "invalid order response", "wire_id": wireID}
@@ -1247,6 +1357,56 @@ func normalizeInboundMessage(msg Message) Message {
 	}
 
 	return msg
+}
+
+// retryAfterFromData reads a login rate-limit delay. retry_after_ms is
+// milliseconds. Retry-After and retry_after are seconds, matching the HTTP header.
+func retryAfterFromData(data map[string]any) (time.Duration, bool) {
+	if data == nil {
+		return 0, false
+	}
+	if n, ok := jsonNumber(data["retry_after_ms"]); ok {
+		if n < 0 {
+			n = 0
+		}
+		return time.Duration(n) * time.Millisecond, true
+	}
+	for _, key := range []string{"Retry-After", "retry_after"} {
+		if n, ok := jsonNumber(data[key]); ok {
+			if n < 0 {
+				n = 0
+			}
+			return time.Duration(n) * time.Second, true
+		}
+		if s, ok := data[key].(string); ok {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			n, err := strconv.Atoi(s)
+			if err != nil || n < 0 {
+				continue
+			}
+			return time.Duration(n) * time.Second, true
+		}
+	}
+	return 0, false
+}
+
+func jsonNumber(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func stringFromAny(v any) string {

@@ -13,11 +13,12 @@ For the recipient-facing API tutorial, see `bundle/SDK_REFERENCE.md`
 | File                                  | Surface                                       |
 | ------------------------------------- | --------------------------------------------- |
 | `sdk/client.go`                       | `GodarkClient`, `ClientConfig`, `TransportConfig` |
-| `sdk/rest_client.go`                  | `GodarkRestClient`, `RestClientConfig` (one-shot HPKE REST; client-order ids are not registered on REST place) |
+| `sdk/rest_client.go`                  | `GodarkRestClient`, `RestClientConfig` (one-shot HPKE REST; a client order id is sealed in the place, as on WebSocket) |
 | `sdk/market_data.go`                  | `MarketDataClient`, `MarketDataConfig`, `MarketDataMessage` |
 | `sdk/types.go`                        | `OrderAck`, `OrderUpdate`, `PositionUpdate`, etc. |
 | `sdk/enums.go`                        | `Side`, `OrderType`, `OrderStatus`, `TimeInForce`, etc. |
-| `sdk/errors.go`                       | `AuthenticationError`, `SessionError`, `OrderError`, `ConnectionError`, `EncryptionError`, `TimeoutError` |
+| `sdk/errors.go`                       | `AuthenticationError`, `SessionError`, `OrderError`, `ConnectionError`, `EncryptionError`, `TimeoutError`, `OrderNotFoundError`, `UnknownOutcomeError`, `PlaceMayRetry` |
+| `sdk/order_recovery.go`               | Client order id rule, place-outcome classifier (HTTP 408 / 5xx, transport, timeout), Get Order recovery, cancel-by-client-id refusal |
 | `sdk/order_error_code.go`             | Numeric -> symbolic reject reason map (`OrderErrorCodes`) |
 | `sdk/proto.go`                        | Hand-written wrappers around generated proto (AAD builders, parsers, encoders) |
 | `sdk/symbols.go` + `sdk/shared/symbols.json` | Embedded symbol-id table |
@@ -38,8 +39,10 @@ above is enumerated in `bundle/SDK_REFERENCE.md`.
   - **Trading WS endpoint**: `wss://api.godark-dex.com/ws/v1` (overridable
     via `GODARK_EDGE_URL` / `GDX_EDGE_URL`).
   - **REST root**: `https://api.godark-dex.com/api/v1` (auto-derived from
-    the WS host). Key-pair clients mint `POST /api/v1/auth/token` and the
-    WebSocket login uses that `access_token`.
+    the WS host). Key-pair WebSocket login signs `{timestamp}GET/ws/v1`
+    with the Ed25519 private key (`api_key`, timestamp, base64 signature).
+    The private key is PKCS#8 PEM text or a path (`GODARK_PRIVATE_KEY` or
+    `GODARK_PRIVATE_KEY_PATH`). There is no API secret and no passphrase.
   - **Public `/ws/v1` channels**: `orders`, `positions`, `volume`,
     `open_interest`, `funding_rate`. No `trades` channel. An unknown channel
     fails the subscribe waiter immediately.
@@ -73,10 +76,10 @@ batch-modify/TP-SL (including `QuoteNotional`, min fill, and trigger) are
 shopspring/decimal; `NormalizeDecimal` validates against instrument
 `price_decimals` / `quantity_decimals`. `SlippageBps` is only for `MARKET`
 and `STOP_MARKET`; omit it (nil) to use the venue max walk cap. `PEG` is
-incompatible with post-only. `ClientOrderID` is registered only after a
-successful WebSocket place, and only an HTTP 200 from
-`POST /orders/_register_coid` counts. REST place does not register it.
+incompatible with post-only. A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. Query by that id before retrying an unknown place, then cancel the venue order id. Disconnect does not cancel resting orders.
 See `bundle/SDK_REFERENCE.md` for recipient-facing trading-command examples.
+
+On a live `OrderUpdate` (`sdk/types.go`), `Price` is the submitted limit, an exact decimal string. `AvgFillPrice` is the cumulative execution VWAP, also an exact decimal string. `AvgFillPrice`, `TradingFee`, and `RealizedPnl` are empty strings when the proto field is absent. `AvgFillPrice` is empty before any fill and is not the submitted limit in `Price`; do not substitute `Price` when it is empty. A negative `TradingFee` is a maker rebate; keep the signed decimal as received. `RealizedPnl` is set on closing or terminal fills and stays empty when the fill did not realize PnL.
 
 Current `gdx-core` encrypted wire identity is the authenticated 32-byte Solana
 account. The vendored SDK derives it from `auth_result.account` / JWT `sub` and
@@ -114,4 +117,12 @@ The PR is annotated with a checklist: review the descriptor diff under
 
 ## RestClient example
 
-`rest_client_example` covers REST auth (`POST /api/v1/auth/token`), encrypted position, open-order, and account reads, and public funding/OI/volume GETs. It does not place orders. `full_trader_rest` places, modifies, and cancels one post-only limit (priced from the live mark, at least 500 away) over one-shot HPKE REST and reads positions with `GetPositions`. Neither REST path registers a client-order id.
+`rest_client_example` Ed25519-signs protected REST (`API-Key`, `API-Timestamp`, and `API-Signature`). It does not call `POST /api/v1/auth/token`. The account is `RestClientConfig.Account` / `GODARK_ACCOUNT` (localnet `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`); the edge does not return a JWT. The example reads encrypted positions, open orders, and the account summary (`GetAccount` returns `AccountSummaryUpdate`; a nil `Summary` is unknown, not zero), plus unsigned public funding/OI/volume GETs. It does not place orders. `full_trader_rest` places, modifies, and cancels one post-only limit (priced from the live mark, at least 500 away, rounded to the `tick_size` from `GET /api/v1/instruments`) over one-shot HPKE REST and reads positions with `GetPositions`. Neither REST example sets a client order id.
+
+## Private-order contract
+
+The client order id rule, the 24-hour lock, the REJECTED row with order id
+`0`, TRIGGERED stop parents, place recovery (HTTP 408 / 500 / 502 / 503 / 504,
+transport errors, and timeouts are an unknown outcome), and
+cancel-by-client-id are documented in `bundle/SDK_REFERENCE.md`
+("Client order ids and place recovery") and in the upstream SDK README.

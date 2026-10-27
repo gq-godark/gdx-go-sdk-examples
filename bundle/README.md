@@ -38,15 +38,18 @@ environment. This README names the variables and does not include secrets.
 
 Required for hosted key-pair auth:
 
-- `GODARK_API_KEY_ID`
-- `GODARK_API_SECRET`
-- `GODARK_PASSPHRASE`
+- `GODARK_API_KEY_ID` — `gdk_` + 32 hex
+- `GODARK_PRIVATE_KEY` — Ed25519 PKCS#8 PEM text or a path to the PEM file
+  (or set `GODARK_PRIVATE_KEY_PATH`). There is no API secret and no
+  passphrase.
 
 Optional:
 
 - `GODARK_EDGE_URL` — WebSocket origin. Empty uses the testnet preset.
 - `GODARK_REST_URL` — REST origin. Empty is derived from the edge host.
-- `GODARK_ACCOUNT` — Solana account fallback when an older edge omits it.
+- `GODARK_ACCOUNT` — required for REST. The edge does not return a JWT.
+  Localnet: `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`. WebSocket login
+  still returns the account; this value is only a fallback there.
 - `GDX_HPKE_STATIC_PUBLIC_KEY` — sequencer HPKE pin. Required on localnet;
   testnet and devnet pins are baked in. Aliases: `GDX_HPKE_STATIC_PUBKEY`,
   `GODARK_HPKE_STATIC_PUBLIC_KEY`, `VITE_GDX_HPKE_STATIC_PUBKEY`.
@@ -91,9 +94,7 @@ replace github.com/gq-godark/gdx-go-sdk => ./vendor/godark/sdk
 (Or copy `sdk/` into your own project and reference it as
 `replace ... => ./sdk`.)
 
-Key-pair clients mint `POST /api/v1/auth/token` and log in on `/ws/v1` with
-that REST `access_token`. The key id, secret, and passphrase are not the
-WebSocket login token.
+Key-pair WebSocket login signs `{timestamp}GET/ws/v1` with Ed25519 and sends `api_key`, timestamp, and signature. Protected REST signs each request with the same Ed25519 key over `{timestamp}{METHOD}{path}{body}` (`API-Key`, `API-Timestamp`, and `API-Signature`). There is no `POST /api/v1/auth/token`. Set `GODARK_ACCOUNT` for REST (localnet `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`).
 
 `/ws/v1` subscribe channels are `orders`, `positions`, `volume`,
 `open_interest`, and `funding_rate`. An unknown channel (including `trades`)
@@ -101,9 +102,11 @@ returns an error on the subscribe waiter instead of waiting out the command
 timeout. There is no trades channel on `/ws/v1`.
 
 `Price`, `Quantity`, and the other price/size fields are Go `string` values.
-`ClientOrderID` is sent to `POST /orders/_register_coid` only after a
-successful WebSocket place, and only a HTTP 200 response counts as
-registered. A REST place does not register a client-order id.
+A price must be a multiple of the instrument `tick_size` and a quantity a
+multiple of `lot_size` (`GET /api/v1/instruments`); the examples read the tick
+from that endpoint. See `SDK_REFERENCE.md` for the client order id and place
+recovery contract and for `AccountSummaryUpdate`.
+A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. If the place outcome is unknown, query Get Order by that client id before retrying, then cancel the returned venue order id. Disconnect does not cancel resting orders.
 
 ```go
 package main
@@ -123,14 +126,14 @@ func main() {
 
     rest, err := godark.NewRestClient(godark.RestClientConfig{
         APIKeyID:   os.Getenv("GODARK_API_KEY_ID"),
-        APISecret:  os.Getenv("GODARK_API_SECRET"),
-        Passphrase: os.Getenv("GODARK_PASSPHRASE"),
+        PrivateKey:  os.Getenv("GODARK_PRIVATE_KEY"),
+                Account:    os.Getenv("GODARK_ACCOUNT"),
         BaseURL:    os.Getenv("GODARK_REST_URL"),
     })
     if err != nil {
         log.Fatal(err)
     }
-    if err := rest.Connect(ctx); err != nil { // REST auth/token
+    if err := rest.Connect(ctx); err != nil { // signs later REST calls; account is GODARK_ACCOUNT
         log.Fatal(err)
     }
     defer rest.Disconnect(ctx)
@@ -143,14 +146,13 @@ func main() {
 
     client, err := godark.NewClient(godark.ClientConfig{
         APIKeyID:   os.Getenv("GODARK_API_KEY_ID"),
-        APISecret:  os.Getenv("GODARK_API_SECRET"),
-        Passphrase: os.Getenv("GODARK_PASSPHRASE"),
-        BaseURL:    os.Getenv("GODARK_EDGE_URL"),
+        PrivateKey:  os.Getenv("GODARK_PRIVATE_KEY"),
+                BaseURL:    os.Getenv("GODARK_EDGE_URL"),
     })
     if err != nil {
         log.Fatal(err)
     }
-    if err := client.Connect(ctx); err != nil { // WS login uses the REST access token
+    if err := client.Connect(ctx); err != nil { // signed key-pair WS login
         log.Fatal(err)
     }
     defer client.Disconnect()
@@ -164,7 +166,7 @@ func main() {
         Symbol:    "BTC-USDC-PERP",
         Side:      godark.SideSell,
         OrderType: godark.OrderTypeLimit,
-        Price:     sellPx, // post-only limit at least 500 above the live mark
+        Price:     sellPx, // tick-aligned post-only limit at least 500 above the live mark
         Quantity:  "0.001",
         Options:   godark.PlaceOrderOptions{PostOnly: true},
     })

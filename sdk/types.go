@@ -27,6 +27,9 @@ type PlaceOrderOptions struct {
 	ReduceOnly bool
 	PostOnly   bool
 	StpMode    StpMode
+	// ClientOrderID is sealed inside PlaceOrderInput. PlaceOrder copies
+	// PlaceOrderRequest.ClientOrderID here before building the body.
+	ClientOrderID string
 	// PegOffsetBps is signed bps vs Pyth mark for PEG orders.
 	PegOffsetBps *int32
 	// TriggerPrice is the mark trigger for STOP_MARKET / STOP_LIMIT orders.
@@ -101,10 +104,14 @@ type MassQuoteLegResult struct {
 }
 
 // MassQuoteAck is the batch-level result of a mass quote: one entry per leg.
+// ErrorCode and RejectText are set when the sequencer rejects the whole
+// request; MassQuote then returns an OrderError.
 type MassQuoteAck struct {
-	Success  bool
-	Sequence string
-	Results  []MassQuoteLegResult
+	Success    bool
+	Sequence   string
+	Results    []MassQuoteLegResult
+	ErrorCode  *uint32
+	RejectText string
 }
 
 // BatchCancelLegResult is the outcome of cancelling one order id in a batch.
@@ -115,10 +122,14 @@ type BatchCancelLegResult struct {
 }
 
 // BatchCancelAck is the batch-level result of a batch cancel.
+// ErrorCode and RejectText are set when the sequencer rejects the whole
+// request; BatchCancel then returns an OrderError.
 type BatchCancelAck struct {
-	Success  bool
-	Sequence string
-	Results  []BatchCancelLegResult
+	Success    bool
+	Sequence   string
+	Results    []BatchCancelLegResult
+	ErrorCode  *uint32
+	RejectText string
 }
 
 // BatchModifyLegResult is the outcome of amending one resting order in a batch.
@@ -129,10 +140,14 @@ type BatchModifyLegResult struct {
 }
 
 // BatchModifyAck is the batch-level result of a batch modify.
+// ErrorCode and RejectText are set when the sequencer rejects the whole
+// request before any leg is amended.
 type BatchModifyAck struct {
-	Success  bool
-	Sequence string
-	Results  []BatchModifyLegResult
+	Success    bool
+	Sequence   string
+	Results    []BatchModifyLegResult
+	ErrorCode  *uint32
+	RejectText string
 }
 
 // TpslAck is the RPC reply for amend / cancel TP-SL (live feed remains TpslUpdate).
@@ -170,8 +185,18 @@ type OrderUpdate struct {
 	Timestamp     uint64
 	// Leverage is the client-selected leverage at order-placement time (1 = 1x).
 	Leverage int32
-	// RealizedPnl is set on closing / terminal fills; empty when absent.
+	// RealizedPnl is an exact decimal string set on closing / terminal fills.
+	// Empty when the proto field is absent.
 	RealizedPnl string
+	// AvgFillPrice is the cumulative execution VWAP as an exact decimal string.
+	// Empty when the proto field is absent. It is not the submitted limit in Price.
+	AvgFillPrice string
+	// TradingFee is an exact decimal string, including a leading minus for maker
+	// rebates. Empty when the proto field is absent.
+	TradingFee string
+	// TriggeredOrderID is the venue id of the spawned child when a stop
+	// parent becomes TRIGGERED. Empty when absent.
+	TriggeredOrderID string
 }
 
 // PositionUpdate is a push frame describing a single position delta (fill,
@@ -190,27 +215,68 @@ type PositionUpdate struct {
 	Timestamp     uint64
 }
 
-// AccountMarginSummary is the authoritative account-level margin summary
-// (decimal string amounts).
-type AccountMarginSummary struct {
-	TotalCollateral     string
-	PositionMargin      string
-	ReservedOrderMargin string
-	FreeCollateral      string
-	AccountEquity       string
-	UnrealizedPnl       string
-	CrossAvailable      string
-	RealizedPnl         string
+// AccountSummary is the sequencer account totals (decimal strings).
+// A nil summary on a push means the edge did not send one.
+type AccountSummary struct {
+	CashBalance        string
+	UnrealizedPnl      string
+	Equity             string
+	PositionMargin     string
+	OrderMargin        string
+	InitialMargin      string
+	MaintenanceMargin  string
+	Available          string
+	Withdrawable       string
+	PendingWithdrawals string
+	RealizedPnl        string
 }
 
-// AccountMarginUpdate is an encrypted NodeResponse::AccountMarginUpdate (REST
-// snapshot or WS push).
-type AccountMarginUpdate struct {
+// AccountSummaryUpdate is an encrypted account summary (REST snapshot or WS push).
+type AccountSummaryUpdate struct {
 	OwnerAccount    string
 	UserUUID        string
 	ServerTimestamp uint64
-	Account         *AccountMarginSummary
+	Summary         *AccountSummary
 	CorrelationID   uint64
+	AsOfTx          uint64
+}
+
+// OrderRow is the private order returned by Get Order. Working, parked,
+// and retained terminal orders share this shape. Status comes from the
+// decrypted sequencer row.
+type OrderRow struct {
+	OrderID           string
+	SymbolID          int64
+	Side              Side
+	OrderType         OrderType
+	Price             string
+	Quantity          string
+	FilledQty         string
+	RemainingQty      string
+	Status            OrderStatus
+	TimeInForce       TimeInForce
+	Leverage          int32
+	Timestamp         uint64
+	CorrelationID     uint64
+	ExpiryTime        *uint64
+	ReduceOnly        bool
+	PostOnly          bool
+	TakeProfit        string
+	StopLoss          string
+	TpslStatus        string
+	CloseReason       string
+	PegOffsetBps      *int32
+	TriggerPrice      string
+	AvgFillPrice      string
+	CancelReason      CancelReason
+	RejectReasonCode  *uint32
+	RealizedPnl       string
+	TradingFee        string
+	TerminalTimestamp *uint64
+	ClientOrderID     string
+	// TriggeredOrderID is the venue id of the child order on a TRIGGERED
+	// stop parent. Empty when absent.
+	TriggeredOrderID string
 }
 
 // OpenOrderRow is one resting order within an OpenOrdersSnapshot.

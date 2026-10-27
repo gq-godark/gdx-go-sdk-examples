@@ -14,9 +14,9 @@ const (
 type OrderType string
 
 const (
-	OrderTypeMarket    OrderType = "MARKET"
-	OrderTypeLimit     OrderType = "LIMIT"
-	OrderTypePeg       OrderType = "PEG"
+	OrderTypeMarket     OrderType = "MARKET"
+	OrderTypeLimit      OrderType = "LIMIT"
+	OrderTypePeg        OrderType = "PEG"
 	OrderTypeStopMarket OrderType = "STOP_MARKET"
 	OrderTypeStopLimit  OrderType = "STOP_LIMIT"
 )
@@ -38,6 +38,7 @@ const (
 	OrderStatusFilled          OrderStatus = "FILLED"
 	OrderStatusCancelled       OrderStatus = "CANCELLED"
 	OrderStatusRejected        OrderStatus = "REJECTED"
+	OrderStatusTriggered       OrderStatus = "TRIGGERED"
 )
 
 type OrderUpdateType string
@@ -101,10 +102,10 @@ const (
 type StpMode string
 
 const (
-	StpModeUnspecified      StpMode = "UNSPECIFIED"
-	StpModeCancelResting    StpMode = "CANCEL_RESTING"
-	StpModeCancelAggressor  StpMode = "CANCEL_AGGRESSOR"
-	StpModeCancelBoth       StpMode = "CANCEL_BOTH"
+	StpModeUnspecified     StpMode = "UNSPECIFIED"
+	StpModeCancelResting   StpMode = "CANCEL_RESTING"
+	StpModeCancelAggressor StpMode = "CANCEL_AGGRESSOR"
+	StpModeCancelBoth      StpMode = "CANCEL_BOTH"
 )
 
 var stpModeToProto = map[StpMode]int32{
@@ -168,6 +169,7 @@ var orderStatusFromProto = map[int32]OrderStatus{
 	3: OrderStatusFilled,
 	4: OrderStatusCancelled,
 	5: OrderStatusRejected,
+	6: OrderStatusTriggered,
 }
 
 var orderUpdateTypeFromProto = map[int32]OrderUpdateType{
@@ -191,15 +193,15 @@ var positionUpdateTypeFromProto = map[int32]PositionUpdateType{
 }
 
 var cancelReasonFromProto = map[int32]CancelReason{
-	1: CancelReasonUserRequested,
-	2: CancelReasonIOCRemainder,
-	3: CancelReasonFOKNotFilled,
-	4: CancelReasonExpired,
-	5: CancelReasonSystem,
-	6: CancelReasonADL,
-	7: CancelReasonLiquidatedCanceled,
-	8: CancelReasonMarginCanceled,
-	9: CancelReasonReduceOnly,
+	1:  CancelReasonUserRequested,
+	2:  CancelReasonIOCRemainder,
+	3:  CancelReasonFOKNotFilled,
+	4:  CancelReasonExpired,
+	5:  CancelReasonSystem,
+	6:  CancelReasonADL,
+	7:  CancelReasonLiquidatedCanceled,
+	8:  CancelReasonMarginCanceled,
+	9:  CancelReasonReduceOnly,
 	10: CancelReasonStpExpireTaker,
 	11: CancelReasonStpCancelResting,
 }
@@ -224,6 +226,7 @@ var requestTypeToProto = map[string]int32{
 	"cancel_all":         16,
 	"close_all":          17,
 	"reverse":            18,
+	"get_order":          19,
 }
 
 var responseMessageTypeToProto = map[string]int32{
@@ -244,6 +247,7 @@ var responseMessageTypeToProto = map[string]int32{
 	"close_all_ack":         14,
 	"reverse_ack":           15,
 	"tpsl_ack":              16,
+	"get_order":             17,
 }
 
 // SideFromProto / OrderTypeFromProto / ... are exported because the proto
