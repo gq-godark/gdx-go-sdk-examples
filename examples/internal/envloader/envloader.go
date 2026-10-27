@@ -23,7 +23,7 @@ import (
 )
 
 // DemoQuantity is the largest size the trading examples place (4 dp).
-const DemoQuantity = "0.001"
+const DemoQuantity = "0.01"
 
 var (
 	osPresent     map[string]struct{}
