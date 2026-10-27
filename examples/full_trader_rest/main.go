@@ -174,9 +174,10 @@ func run(ctx context.Context, client *godark.GodarkRestClient) int {
 		return 1
 	}
 	fmt.Println("modified success=", mod.Success, "price=", newPrice)
+	modifiedAt := time.Now()
 
 	// A reprice restarts the minimum rest time.
-	if err := cancelOwn(ctx, client, ack.OrderID, time.Now()); err != nil {
+	if err := cancelOwn(ctx, client, ack.OrderID, modifiedAt); err != nil {
 		envloader.PrintOrderError("CancelOrder", err)
 		return 1
 	}
