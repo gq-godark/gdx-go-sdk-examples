@@ -7,8 +7,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/gq-godark/gdx-go-sdk/internal/hpke"
-	edgepb "github.com/gq-godark/gdx-go-sdk/proto/gdx/edge/v1"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/hpke"
+	edgepb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/edge/v1"
 )
 
 // DecodedBinary is a decoded TradingWsBinaryFrame body variant.

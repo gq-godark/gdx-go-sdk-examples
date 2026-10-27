@@ -17,11 +17,11 @@ import (
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/gq-godark/gdx-go-sdk/internal/identity"
-	commonpb "github.com/gq-godark/gdx-go-sdk/proto/gdx/common/v1"
-	edgepb "github.com/gq-godark/gdx-go-sdk/proto/gdx/edge/v1"
-	healthpb "github.com/gq-godark/gdx-go-sdk/proto/gdx/health/v1"
-	sequencerpb "github.com/gq-godark/gdx-go-sdk/proto/gdx/sequencer/v1"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/identity"
+	commonpb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/common/v1"
+	edgepb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/edge/v1"
+	healthpb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/health/v1"
+	sequencerpb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/sequencer/v1"
 )
 
 // SequencerPush is the union type emitted by ParseSequencerToEdgeMessage.

@@ -18,14 +18,14 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/gq-godark/gdx-go-sdk/internal/hpke"
-	"github.com/gq-godark/gdx-go-sdk/internal/identity"
-	"github.com/gq-godark/gdx-go-sdk/internal/rest"
-	"github.com/gq-godark/gdx-go-sdk/internal/session"
-	"github.com/gq-godark/gdx-go-sdk/internal/transport"
-	"github.com/gq-godark/gdx-go-sdk/internal/wire"
-	commonpb "github.com/gq-godark/gdx-go-sdk/proto/gdx/common/v1"
-	edgepb "github.com/gq-godark/gdx-go-sdk/proto/gdx/edge/v1"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/hpke"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/identity"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/rest"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/session"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/transport"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/wire"
+	commonpb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/common/v1"
+	edgepb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/edge/v1"
 )
 
 // Default testnet WebSocket origin. The client appends `/ws/v1`.
