@@ -1,0 +1,78 @@
+stages:
+  - test
+  - release
+  - verify
+
+default:
+  tags:
+    - sdk
+  interruptible: true
+
+variables:
+  GOPATH: "$CI_PROJECT_DIR/.go"
+  GOTOOLCHAIN: local
+  # The import path integrators use. Go has no package registry: the path is
+  # the fetch address, and proxy.golang.org keeps every version it has seen.
+  # Changing it is a breaking change for every consumer.
+  SDK_MODULE_PATH: "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk"
+
+cache:
+  key:
+    files:
+      - go.sum
+  paths:
+    - .go/pkg/mod
+
+build:
+  stage: test
+  image: golang:$GO_VERSION-bookworm
+  parallel:
+    matrix:
+      - GO_VERSION: ["1.22", "1.23"]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - 'go vet ./...'
+    - 'go build ./examples/...'
+    - 'cd sdk && go vet ./... && go build ./...'
+
+sdk_module:
+  stage: release
+  image: golang:1.23-bookworm
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^sdk\/v[0-9]+\.[0-9]+\.[0-9]+$/
+  script:
+    - 'cd sdk'
+    - 'MODULE="$(go list -m)"'
+    - '[ "$MODULE" = "$SDK_MODULE_PATH" ] || { echo "sdk/go.mod declares $MODULE but the tag publishes $SDK_MODULE_PATH"; exit 1; }'
+    - 'go mod verify'
+    - 'go vet ./...'
+    - 'go build ./...'
+
+public_fetch:
+  stage: verify
+  image: golang:1.23-bookworm
+  needs:
+    - sdk_module
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^sdk\/v[0-9]+\.[0-9]+\.[0-9]+$/
+  # Runs with no credentials and a fresh module cache, the way an
+  # integrator's machine does. A failure here means outsiders cannot install
+  # this version.
+  cache: []
+  variables:
+    GOPATH: "/tmp/gopath"
+    GOFLAGS: "-modcacherw"
+    GIT_TERMINAL_PROMPT: "0"
+  script:
+    - 'VERSION="${CI_COMMIT_TAG#sdk/}"'
+    - 'git config --global --unset-all credential.helper || true'
+    - 'git -c credential.helper= ls-remote "https://gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples.git" "refs/tags/$CI_COMMIT_TAG" >/dev/null || { echo "error: godark/gdx-go-sdk-examples is not anonymously cloneable; flip GitLab visibility to Public before tagging $CI_COMMIT_TAG" >&2; exit 1; }'
+    - 'GOPROXY=direct GONOSUMDB="$SDK_MODULE_PATH" go list -m "$SDK_MODULE_PATH@$VERSION"'
+    - 'GOPROXY=https://proxy.golang.org go list -m "$SDK_MODULE_PATH@$VERSION"'
+    - 'mkdir /tmp/consumer && cd /tmp/consumer && go mod init example.com/consumer'
+    - 'GOPROXY=https://proxy.golang.org go get "$SDK_MODULE_PATH@$VERSION"'
+    - 'printf "package main\n\nimport godark \"%s\"\n\nvar _ = godark.NewRestClient\n\nfunc main() {}\n" "$SDK_MODULE_PATH" > main.go'
+    - 'go build ./...'
+    - 'echo "public install ok: $SDK_MODULE_PATH@$VERSION"'

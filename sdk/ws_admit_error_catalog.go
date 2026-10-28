@@ -1,6 +1,6 @@
 package godark
 
-import commonv1 "github.com/gq-godark/gdx-go-sdk/proto/gdx/common/v1"
+import commonv1 "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/common/v1"
 
 func buildWsAdmitErrorCodes() []WsAdmitErrorEntry {
 	entries := make([]WsAdmitErrorEntry, 0, len(wsAdmitErrorReasons))

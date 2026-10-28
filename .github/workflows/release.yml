@@ -96,7 +96,7 @@ jobs:
       - name: Compute version + bundle name
         id: ver
         run: |
-          base="$(grep -m1 '^require github.com/gq-godark/gdx-go-sdk' go.mod | awk '{print $3}' | sed 's/^v//')"
+          base="$(grep -m1 '^require gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk ' go.mod | awk '{print $3}' | sed 's/^v//')"
           if [ -z "$base" ]; then
             echo "::error::Could not parse godark version from go.mod"
             exit 1

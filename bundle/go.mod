@@ -4,7 +4,7 @@ go 1.22.0
 
 toolchain go1.22.2
 
-require github.com/gq-godark/gdx-go-sdk v0.1.0
+require gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk v0.2.0
 
 require (
 	github.com/cloudflare/circl v1.6.0 // indirect
@@ -15,4 +15,4 @@ require (
 	google.golang.org/protobuf v1.36.4 // indirect
 )
 
-replace github.com/gq-godark/gdx-go-sdk => ./sdk
+replace gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk => ./sdk

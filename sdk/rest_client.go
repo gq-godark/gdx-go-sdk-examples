@@ -16,10 +16,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	gdxcrypto "github.com/gq-godark/gdx-go-sdk/internal/crypto"
-	"github.com/gq-godark/gdx-go-sdk/internal/hpke"
-	"github.com/gq-godark/gdx-go-sdk/internal/identity"
-	"github.com/gq-godark/gdx-go-sdk/internal/rest"
+	gdxcrypto "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/crypto"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/hpke"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/identity"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/rest"
 )
 
 const defaultRestBaseURL = "https://api.godark-dex.com"

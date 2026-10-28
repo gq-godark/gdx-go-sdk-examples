@@ -4,7 +4,7 @@ Self-contained darkpool trading examples for the GoDark Go SDK.
 
 This repository is the **maintainer-grade** view: it builds the distribution
 zip uploaded as a GitHub Release on every push to `main`, runs CI on every
-PR, and tracks the pinned upstream `gq-godark/gdx-go-sdk` commit under
+PR, and tracks the pinned upstream `godark/gdx-go-sdk` (GitLab) commit under
 `sdk/UPSTREAM_REF`. Recipients receive the zip; see `bundle/README.md` for
 the integrator-facing copy of these instructions.
 
@@ -12,11 +12,12 @@ the integrator-facing copy of these instructions.
 
 ```text
 gdx-go-sdk-examples/
-├── go.mod                                module github.com/gq-godark/gdx-go-sdk-examples
-├── go.sum                                with `replace github.com/gq-godark/gdx-go-sdk => ./sdk`
+├── go.mod                                module gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples
+├── go.sum                                with `replace gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk => ./sdk`
 ├── README.md                             (this file)
 ├── SDK_REFERENCE.md                      maintainer view of the public surface
 ├── .env.example
+├── .gitlab-ci.yml                        build checks + sdk/v* module release checks
 ├── bundle/
 │   ├── README.md                         ships in the zip as ./README.md
 │   └── SDK_REFERENCE.md                  ships in the zip as ./SDK_REFERENCE.md
@@ -94,7 +95,7 @@ waiter. There is no trades channel on `/ws/v1`.
 
 A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. If the place outcome is unknown, query Get Order by that client id before retrying, then cancel the returned venue order id. Disconnect does not cancel resting orders. `SlippageBps` is only for `MARKET` and `STOP_MARKET`. `PEG` is incompatible with post-only.
 
-The `replace github.com/gq-godark/gdx-go-sdk => ./sdk` directive in
+The `replace gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk => ./sdk` directive in
 `go.mod` resolves the SDK from the vendored copy, so `go build` never has
 to fetch the godark module from a GOPROXY at all.
 
@@ -105,7 +106,7 @@ open a rolling PR when `gdx-go-sdk@main` ships a new commit, or refresh
 locally:
 
 ```bash
-git clone git@github.com:gq-godark/gdx-go-sdk.git ../gdx-go-sdk
+git clone https://gitlab.prod-env.goquant.io/godark/gdx-go-sdk.git ../gdx-go-sdk
 bash scripts/refresh_sdk.sh ../gdx-go-sdk
 git add sdk/
 git commit -m "chore(sdk): bump godark to <SHA>"
@@ -137,6 +138,35 @@ local hand-edits to `sdk/` can never silently make it into a release zip.
 
 The GitHub App (`godark-ci`) used for cross-repo access only requires
 `contents: read` on `gdx-go-sdk`; no PAT or SSH key is needed in CI.
+
+## Go module release
+
+`sdk/` is also published as the Go module
+`gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk`. Integrators
+install it with:
+
+```bash
+go get gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk@latest
+```
+
+Go reads versions from git tags in this repository. Because the module is
+in the `sdk/` subdirectory, release tags use the `sdk/` prefix:
+
+```bash
+git tag sdk/v0.2.0 <commit-on-main>
+git push origin sdk/v0.2.0
+```
+
+`.gitlab-ci.yml` checks the module on merge requests and `main`. On an
+`sdk/v*` tag it verifies the module path and builds the module, then
+resolves the tag through `proxy.golang.org` and through `GOPROXY=direct`
+without credentials. A failed public fetch means the project is not public
+or the tag is wrong.
+
+Do not move or delete a published tag. `proxy.golang.org` and
+`sum.golang.org` keep every version they have seen. To withdraw a version,
+add a `retract` directive to `go.mod` in `gdx-go-sdk`, refresh `sdk/`, and
+tag the next release.
 
 ## Concurrency contract
 

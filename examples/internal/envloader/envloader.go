@@ -19,7 +19,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/gq-godark/gdx-go-sdk"
+	godark "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk"
 )
 
 // DemoQuantity is the largest size the trading examples place (4 dp).

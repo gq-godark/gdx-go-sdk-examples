@@ -8,7 +8,7 @@
 #        - If $UPSTREAM_SRC is set, use that directory (CI / explicit local
 #          checkout).
 #        - Else if a sibling ../gdx-go-sdk exists, use that.
-#        - Else clone gq-godark/gdx-go-sdk@<pinned-ref> into a temp dir.
+#        - Else clone godark/gdx-go-sdk@<pinned-ref> from GitLab into a temp dir.
 #   3. Verifies the resolved upstream is at exactly the pinned ref.
 #   4. Parity check: vendored sdk/ must match $UPSTREAM_SRC for every Go
 #      source file the bundle ships (excluding *_test.go, .git/, .github/,
@@ -50,7 +50,8 @@
 #   UPSTREAM_SRC=/path/to/gdx-go-sdk bash scripts/package.sh
 set -euo pipefail
 
-UPSTREAM_REPO="gq-godark/gdx-go-sdk"
+UPSTREAM_REPO="godark/gdx-go-sdk"
+UPSTREAM_URL="${UPSTREAM_URL:-https://gitlab.prod-env.goquant.io/${UPSTREAM_REPO}.git}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -96,11 +97,7 @@ else
   CLEANUP_UPSTREAM=true
   UPSTREAM_SRC="$(mktemp -d)/gdx-go-sdk"
   echo "Cloning ${UPSTREAM_REPO}@${PINNED_REF} -> $UPSTREAM_SRC ..."
-  if command -v gh >/dev/null 2>&1; then
-    gh repo clone "${UPSTREAM_REPO}" "$UPSTREAM_SRC" -- --quiet --filter=blob:none
-  else
-    git clone --quiet --filter=blob:none "https://github.com/${UPSTREAM_REPO}.git" "$UPSTREAM_SRC"
-  fi
+  git clone --quiet --filter=blob:none "${UPSTREAM_URL}" "$UPSTREAM_SRC"
   git -C "$UPSTREAM_SRC" checkout --quiet "$PINNED_REF"
 fi
 
@@ -139,6 +136,7 @@ echo "Upstream verified at pin: $PINNED_REF ($upstream_head_sha)"
 PARITY_EXCLUDES=(
   --exclude='.git'
   --exclude='.github'
+  --exclude='.gitlab-ci.yml'
   --exclude='scripts'
   --exclude='gdx-proto'
   --exclude='.gitmodules'
@@ -193,7 +191,7 @@ cp "${REPO_ROOT}/go.sum"                      "$DEST/go.sum"
 
 # Example sources — rewrite the examples module import path for recipients.
 rewrite_example() {
-  sed 's|github.com/gq-godark/gdx-go-sdk-examples/examples|godark-examples/examples|g' \
+  sed 's|gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/examples|godark-examples/examples|g' \
     "$1" > "$2"
 }
 rewrite_example "${REPO_ROOT}/examples/quickstart/main.go" \
@@ -258,10 +256,11 @@ for f in "${FORBIDDEN_SDK[@]}"; do
   fi
 done
 # Recipient contract: source-only bundle must NOT ship any binaries.
+# sdk/LICENSE is the only allowed file without a source extension.
 # (Catches accidental reintroduction of a `go build` step in CI.)
-if echo "$LISTING" | awk 'NR>3 && $4!="" && $4 !~ /\/$/ && $4 !~ /\.(go|mod|sum|md|json|example)$/ {print}' | grep -v "${DIST_NAME}/$" >/dev/null; then
+if echo "$LISTING" | awk 'NR>3 && $4!="" && $4 !~ /\/$/ && $4 !~ /\.(go|mod|sum|md|json|example)$/ && $4 !~ /\/sdk\/LICENSE$/ {print}' | grep -v "${DIST_NAME}/$" >/dev/null; then
   echo "error: bundle contains non-source artifacts (binaries or unexpected files):" >&2
-  echo "$LISTING" | awk 'NR>3 && $4!="" && $4 !~ /\/$/ && $4 !~ /\.(go|mod|sum|md|json|example)$/ {print "  " $4}' >&2
+  echo "$LISTING" | awk 'NR>3 && $4!="" && $4 !~ /\/$/ && $4 !~ /\.(go|mod|sum|md|json|example)$/ && $4 !~ /\/sdk\/LICENSE$/ {print "  " $4}' >&2
   exit 1
 fi
 
@@ -294,10 +293,12 @@ echo
 echo "bundle-shape assertion: PASSED"
 
 # Must NOT leak internal repo names or maintainer markers into recipient docs.
+# The public module path is the one allowed mention of this repository.
+SDK_MODULE_PATH="gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk"
 if unzip -p "$ARCHIVE" \
     "${DIST_NAME}/README.md" \
     "${DIST_NAME}/SDK_REFERENCE.md" \
-    "${DIST_NAME}/.env.example" 2>/dev/null | strings | grep -qiE \
+    "${DIST_NAME}/.env.example" 2>/dev/null | strings | sed "s#${SDK_MODULE_PATH}##g" | grep -qiE \
   'gdx-go-sdk-examples|UPSTREAM_REF|refresh_sdk|package\.sh|\bvendored\b|gdx-proto'; then
   echo "error: bundle docs contain internal repo references or maintainer markers" >&2
   exit 1

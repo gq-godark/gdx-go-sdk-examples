@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/gq-godark/gdx-go-sdk/internal/hpke"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/hpke"
 )
 
 // ErrNotEstablished is returned by Encrypt / Decrypt before Setup completes.

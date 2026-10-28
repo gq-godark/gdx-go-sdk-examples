@@ -90,7 +90,7 @@ exposes it through `Client.Account()`; UUID accessors are legacy metadata only.
 The release pipeline (`scripts/package.sh` + `.github/workflows/release.yml`)
 guarantees:
 
-  - Vendored `sdk/` is **bit-equal** to `gq-godark/gdx-go-sdk@<UPSTREAM_REF>`
+  - Vendored `sdk/` is **bit-equal** to `godark/gdx-go-sdk@<UPSTREAM_REF>` (GitLab)
     for every file the bundle ships, modulo the rsync excludes documented
     in `scripts/refresh_sdk.sh` (tests, repo docs, in-repo examples,
     `.env*`, VCS/CI metadata).
