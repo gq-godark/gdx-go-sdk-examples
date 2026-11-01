@@ -19,7 +19,7 @@ keep in your own repository):
 // go.mod
 module github.com/your-org/your-mm-bot
 
-go 1.22
+go 1.26
 
 require gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk v0.2.0
 
@@ -103,14 +103,13 @@ persistent HPKE session. Use `GodarkClient` for live private updates and
 subscription replay. REST does not receive the account from the edge, so
 `Account` / `GODARK_ACCOUNT` is required (localnet
 `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`). WebSocket login still
-returns the account in `auth_result`. `UserUUID` remains compatibility
-metadata and is not used for encrypted request identity.
+returns the account in `auth_result`.
 
 ### Public market-data feed -- `MarketDataClient`
 
 Hosted market data defaults to `/ws/v1`. Public channels there are `volume`,
 `open_interest`, and `funding_rate`. There is no `trades` channel on
-`/ws/v1`. `SubscribeOrderbook` is rejected on that path. An unknown channel
+`/ws/v1` and no order book (GoDark is a darkpool). An unknown channel
 fails the subscribe call immediately.
 
 ```go
@@ -211,9 +210,8 @@ client.OnPositionUpdate(func(p *godark.PositionUpdate) { ... })
 client.OnPositionsSnapshot(func(s *godark.PositionsSnapshot) { ... })
 client.OnSystemHealth(func(h *godark.SystemHealthUpdate) { ... })
 client.OnBalanceUpdate(func(b *godark.BalanceUpdate) { ... })
-client.OnMarginAlert(func(a *godark.MarginAlert) { ... })
+client.OnAccountSummary(func(a *godark.AccountSummaryUpdate) { ... })
 client.OnFundingRateUpdate(func(f *godark.FundingRateUpdate) { ... })
-client.OnSettlementUpdate(func(s *godark.SettlementUpdate) { ... })
 
 client.OnError(func(err error)          { ... }) // non-fatal session errors
 client.OnDisconnect(func()              { ... }) // WS closed (any reason)
@@ -261,7 +259,7 @@ if errors.As(err, &oe) {
 Other typed errors you may see:
 
   - `*godark.AuthenticationError` -- login failed (bad API key, expired token)
-  - `*godark.SessionError`        -- HPKE setup handshake or rekey failed
+  - `*godark.SessionError`        -- HPKE setup handshake failed (also after `session_invalidated`)
   - `*godark.ConnectionError`     -- WS or HTTP layer failure
   - `*godark.EncryptionError`     -- crypto path returned an error
   - `*godark.TimeoutError`        -- command exceeded its timeout

@@ -1,5 +1,7 @@
 package godark
 
+import "fmt"
+
 // String-typed enums match python / js / java; the underlying string is the
 // stable wire value used in non-proto contexts (JSON acks, REST payloads).
 // Each enum carries a *FromProto / *ToProto helper for the protobuf int paths.
@@ -52,6 +54,9 @@ const (
 	OrderUpdateTypeModified        OrderUpdateType = "MODIFIED"
 	OrderUpdateTypeCancelRejected  OrderUpdateType = "CANCEL_REJECTED"
 	OrderUpdateTypeModifyRejected  OrderUpdateType = "MODIFY_REJECTED"
+	// OrderUpdateTypeAck: the sequencer recorded the order; validation is
+	// pending and it is not on the book. It does not confirm a place.
+	OrderUpdateTypeAck OrderUpdateType = "ACK"
 )
 
 type PositionUpdateType string
@@ -79,6 +84,7 @@ const (
 	CancelReasonReduceOnly         CancelReason = "REDUCE_ONLY"
 	CancelReasonStpExpireTaker     CancelReason = "STP_EXPIRE_TAKER"
 	CancelReasonStpCancelResting   CancelReason = "STP_CANCEL_RESTING"
+	CancelReasonMinFillRemainder   CancelReason = "MIN_FILL_REMAINDER"
 )
 
 type PositionsSnapshotSource string
@@ -88,15 +94,6 @@ const (
 	PositionsSnapshotSourceInitial     PositionsSnapshotSource = "INITIAL"
 	PositionsSnapshotSourcePeriodic    PositionsSnapshotSource = "PERIODIC"
 	PositionsSnapshotSourceEvent       PositionsSnapshotSource = "EVENT"
-)
-
-type SettlementBatchStatus string
-
-const (
-	SettlementBatchStatusUnspecified SettlementBatchStatus = "UNSPECIFIED"
-	SettlementBatchStatusSubmitted   SettlementBatchStatus = "SUBMITTED"
-	SettlementBatchStatusConfirmed   SettlementBatchStatus = "CONFIRMED"
-	SettlementBatchStatusFailed      SettlementBatchStatus = "FAILED"
 )
 
 type StpMode string
@@ -181,6 +178,7 @@ var orderUpdateTypeFromProto = map[int32]OrderUpdateType{
 	6: OrderUpdateTypeModified,
 	7: OrderUpdateTypeCancelRejected,
 	8: OrderUpdateTypeModifyRejected,
+	9: OrderUpdateTypeAck,
 }
 
 var positionUpdateTypeFromProto = map[int32]PositionUpdateType{
@@ -204,6 +202,7 @@ var cancelReasonFromProto = map[int32]CancelReason{
 	9:  CancelReasonReduceOnly,
 	10: CancelReasonStpExpireTaker,
 	11: CancelReasonStpCancelResting,
+	12: CancelReasonMinFillRemainder,
 }
 
 // Request / response message-type ints used by the docs-wire envelope.
@@ -227,6 +226,62 @@ var requestTypeToProto = map[string]int32{
 	"close_all":          17,
 	"reverse":            18,
 	"get_order":          19,
+	"set_referrer":       20,
+}
+
+// Partition is where core routes a request type (RequestType::partition).
+type Partition int
+
+const (
+	// PartitionBook is one market's book; the header names the market.
+	PartitionBook Partition = iota
+	// PartitionAccount is the account lane; the header names no market.
+	PartitionAccount
+	// PartitionBookOrAccount is one market's book, or the account lane for every market.
+	PartitionBookOrAccount
+)
+
+var requestPartition = map[string]Partition{
+	"place":              PartitionBook,
+	"cancel":             PartitionBook,
+	"modify":             PartitionBook,
+	"update_leverage":    PartitionBook,
+	"adjust_margin":      PartitionBook,
+	"mass_quote":         PartitionBook,
+	"batch_cancel":       PartitionBook,
+	"batch_modify":       PartitionBook,
+	"cancel_tpsl":        PartitionBook,
+	"amend_tpsl":         PartitionBook,
+	"update_margin_mode": PartitionBook,
+	"reverse":            PartitionBook,
+	"cancel_all":         PartitionBookOrAccount,
+	"close_all":          PartitionBookOrAccount,
+	"subscribe":          PartitionAccount,
+	"get_open_orders":    PartitionAccount,
+	"get_positions":      PartitionAccount,
+	"get_account":        PartitionAccount,
+	"get_order":          PartitionAccount,
+	"set_referrer":       PartitionAccount,
+}
+
+// HeaderSymbolFor returns the header symbol_id for requestType: the market
+// for a book request, nil for the account lane. Core refuses a header whose
+// key does not fit the request type, so a mismatch is an error here.
+func HeaderSymbolFor(requestType string, symbolID *uint64) (*uint64, error) {
+	partition, ok := requestPartition[requestType]
+	if !ok {
+		return nil, fmt.Errorf("unknown request type: %q", requestType)
+	}
+	if symbolID != nil && *symbolID == 0 {
+		return nil, fmt.Errorf("%s: symbol id must be positive", requestType)
+	}
+	switch {
+	case partition == PartitionBook && symbolID == nil:
+		return nil, fmt.Errorf("%s goes to one market's book and must name it", requestType)
+	case partition == PartitionAccount && symbolID != nil:
+		return nil, fmt.Errorf("%s goes to the account lane and names no market", requestType)
+	}
+	return symbolID, nil
 }
 
 var responseMessageTypeToProto = map[string]int32{

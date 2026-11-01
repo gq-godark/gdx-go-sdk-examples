@@ -12,11 +12,10 @@ type LeverageSetting struct {
 
 // LeverageSettings is the per-user leverage snapshot returned by
 // GodarkRestClient.GetLeverage via `GET /api/v1/leverage` and pushed over
-// the encrypted WS as `leverage_settings`. REST responses leave UserUUID
+// the encrypted WS as `leverage_settings`. REST responses leave Account
 // empty and ServerTimestamp at zero.
 type LeverageSettings struct {
 	Account         string
-	UserUUID        string
 	Settings        []LeverageSetting
 	ServerTimestamp uint64
 }
@@ -166,7 +165,6 @@ type TpslAck struct {
 type OrderUpdate struct {
 	OrderID       string
 	Account       string
-	UserUUID      string
 	SymbolID      int64
 	Side          Side
 	Status        OrderStatus
@@ -202,7 +200,7 @@ type OrderUpdate struct {
 // PositionUpdate is a push frame describing a single position delta (fill,
 // open, close, funding settlement).
 type PositionUpdate struct {
-	UserUUID      string
+	Account       string
 	SymbolID      int64
 	Side          Side
 	UpdateType    PositionUpdateType
@@ -234,7 +232,6 @@ type AccountSummary struct {
 // AccountSummaryUpdate is an encrypted account summary (REST snapshot or WS push).
 type AccountSummaryUpdate struct {
 	OwnerAccount    string
-	UserUUID        string
 	ServerTimestamp uint64
 	Summary         *AccountSummary
 	CorrelationID   uint64
@@ -314,7 +311,6 @@ type PositionRow struct {
 // all open positions for the authenticated user.
 type PositionsSnapshot struct {
 	Account         string
-	UserUUID        string
 	Rows            []PositionRow
 	ServerTimestamp uint64
 	Source          PositionsSnapshotSource
@@ -333,10 +329,9 @@ type SystemHealthUpdate struct {
 	SchemaVersion  uint32
 }
 
-// BalanceUpdate is a push frame describing the user's collateral balance.
+// BalanceUpdate is the user's collateral balance from a balance_and_position push.
 type BalanceUpdate struct {
 	Account           string
-	UserUUID          string
 	BalanceRaw        uint64
 	Timestamp         uint64
 	Balance           string
@@ -344,65 +339,7 @@ type BalanceUpdate struct {
 	FreeCollateral8dp uint64
 }
 
-// Balance is the REST snapshot returned by
-// GodarkRestClient.GetBalance(ctx, owner). It reports the on-chain
-// USDT balance breakdown across the user's wallet, in-flight shield
-// deposits, and the sequencer-tracked shielded trading balance.
-//
-// All `*Raw` fields are u64 amounts in the asset's smallest denomination
-// (USDT decimals; today this is 1e6 = 1 USDT). Numeric ordering on the
-// wire is decimal-encoded as strings (because u64 doesn't roundtrip
-// JSON safely); the SDK parses them back to uint64 here.
-//
-//	WalletUSDTRaw      - SPL USDT sitting in the user's owner-controlled
-//	                     ATA (the on-chain wallet); funds that can be
-//	                     shielded.
-//	PendingDepositsRaw - shield deposits the user has signed but the
-//	                     sequencer has not yet credited (e.g. inflight
-//	                     Solana txs).
-//	ShieldedBalanceRaw - the user's shielded balance held inside the
-//	                     pool, as tracked by the sequencer. This is the
-//	                     same number streamed by the BalanceUpdate WS
-//	                     push, but as an on-demand snapshot.
-//	WalletUSDTUI       - the same wallet amount expressed as the
-//	                     ui-decimal preview (USDT human units, e.g.
-//	                     12.345). Convenience only; do not use for
-//	                     arithmetic -- always reconcile against
-//	                     WalletUSDTRaw.
-type Balance struct {
-	WalletUSDTRaw      uint64
-	PendingDepositsRaw uint64
-	ShieldedBalanceRaw uint64
-	WalletUSDTUI       float64
-}
-
-// MeProfile is the REST profile snapshot returned by
-// GodarkRestClient.GetMe, fetched from `GET /api/v1/auth/me`. Notably
-// WalletAddress is the Solana base58 owner pubkey the SDK passes as the
-// path parameter to GetBalance.
-type MeProfile struct {
-	ID            string
-	DynamicUserID string
-	Email         string
-	WalletAddress string
-	ReferralCode  string
-	Tier          string
-}
-
-// MarginAlert is a push frame describing a margin tier transition / recovery.
-type MarginAlert struct {
-	Owner            string
-	SymbolID         int64
-	Tier             int32
-	MarginRatioBps   int64
-	MarkPrice        string
-	LiquidationPrice string
-	TS               uint64
-	StateVersion     uint64
-	Recovered        bool
-}
-
-// FundingRateUpdate is a push frame describing per-symbol funding ticks.
+// FundingRateUpdate is one per-symbol funding tick from the public funding_rate channel.
 type FundingRateUpdate struct {
 	SymbolID        int64
 	FundingRate     string
@@ -410,14 +347,14 @@ type FundingRateUpdate struct {
 	LastFundingRate string
 }
 
-// SettlementUpdate is a push frame describing a settlement batch lifecycle
-// transition (Submitted / Confirmed / Failed).
-type SettlementUpdate struct {
-	BatchID           uint64
-	Status            SettlementBatchStatus
-	TxSignature       string
-	Timestamp         uint64
-	AffectedUserUUIDs []string
+// BalanceAndPositionPush is the atomic fill / settlement / liquidation push:
+// the new balance and the full positions snapshot.
+type BalanceAndPositionPush struct {
+	// EventType is why it was sent: "filled", "settlement" or "liquidation".
+	EventType       string
+	ServerTimestamp uint64
+	Balance         *BalanceUpdate
+	Positions       *PositionsSnapshot
 }
 
 // UnknownSequencerPush is emitted by the proto bridge when the sequencer

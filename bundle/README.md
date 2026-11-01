@@ -20,7 +20,7 @@ combined with post-only. Prices and sizes are decimal Go strings.
 | Item    | Requirement                                                                       |
 |---------|-----------------------------------------------------------------------------------|
 | OS / arch | any platform Go supports (Linux, macOS, Windows; amd64, arm64, …)                |
-| Go      | stable ≥ 1.22 (`https://go.dev/dl/`)                                              |
+| Go      | stable ≥ 1.26 (`https://go.dev/dl/`)                                              |
 | Network | default Go module proxy (`proxy.golang.org`) for third-party deps; `godark` is bundled in `sdk/` |
 
 ## 2) Create testnet credentials
@@ -91,7 +91,7 @@ bundled module:
 // go.mod — your own bot
 module github.com/your-org/your-mm-bot
 
-go 1.22
+go 1.26
 
 require gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk v0.2.0
 

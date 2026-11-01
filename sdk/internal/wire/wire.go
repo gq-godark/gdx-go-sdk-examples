@@ -59,7 +59,7 @@ func EncodeHpkeSetupReply(connID uint64, established bool) ([]byte, error) {
 }
 
 // EncryptedOrderRequest wraps header + ciphertext for the wire envelope.
-func EncryptedOrderRequest(header *edgepb.OrderHeader, encryptedBody []byte) *edgepb.EncryptedEdgeRequest {
+func EncryptedOrderRequest(header *edgepb.RequestHeader, encryptedBody []byte) *edgepb.EncryptedEdgeRequest {
 	return &edgepb.EncryptedEdgeRequest{
 		Version:       hpke.WireVersion,
 		Header:        header,

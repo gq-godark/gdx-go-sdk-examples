@@ -18,6 +18,9 @@ const GCMTagLen = hpke.TagLen
 // CryptoSession holds one HPKE sealed transport session.
 //
 // All methods are safe to call from multiple goroutines.
+// ReplayWindow is how far below the highest push nonce seen a push is refused as a replay.
+const ReplayWindow = 4096
+
 type CryptoSession struct {
 	mu             sync.Mutex
 	sealed         *hpke.SealedSession
@@ -27,6 +30,7 @@ type CryptoSession struct {
 	established    bool
 	sendCounter    uint64
 	seenRecvNonces map[uint64]struct{}
+	recvHigh       uint64
 }
 
 // IsEstablished reports whether the HPKE session has completed setup.
@@ -106,6 +110,7 @@ func (s *CryptoSession) Establish() error {
 	s.established = true
 	s.sendCounter = 1
 	s.seenRecvNonces = make(map[uint64]struct{})
+	s.recvHigh = 0
 	return nil
 }
 
@@ -117,34 +122,34 @@ func (s *CryptoSession) AbortSetup() {
 	s.pendingConnID = 0
 }
 
-// GenerateKeypair is retained so older REST call sites fail explicitly.
-func (s *CryptoSession) GenerateKeypair() (string, error) {
-	return "", errors.New("ECDH session.setup is not supported; encrypted REST trading requires HPKE over WebSocket")
-}
-
-// EncryptOrder seals an order payload. Returns (nonce_counter, ciphertext).
-// aad is typically the protobuf-encoded OrderHeader.
-func (s *CryptoSession) EncryptOrder(aad, plaintext []byte) (uint64, []byte, error) {
+// EncryptOrder seals an order payload. buildAAD gets the send nonce and
+// returns the encoded RequestHeader, so the header that is sent is the same
+// bytes the ciphertext is bound to. Returns (aad, ciphertext).
+func (s *CryptoSession) EncryptOrder(buildAAD func(nonce uint64) ([]byte, error), plaintext []byte) ([]byte, []byte, error) {
 	s.mu.Lock()
 	if !s.established || s.sealed == nil {
 		s.mu.Unlock()
-		return 0, nil, ErrNotEstablished
+		return nil, nil, ErrNotEstablished
 	}
 	sealed := s.sealed
 	nonce := s.sendCounter
 	if nonce == ^uint64(0) {
 		s.mu.Unlock()
-		return 0, nil, errors.New("send nonce counter overflow")
+		return nil, nil, errors.New("send nonce counter overflow")
 	}
 	s.sendCounter++
 	s.mu.Unlock()
 
+	aad, err := buildAAD(nonce)
+	if err != nil {
+		return nil, nil, err
+	}
 	nonceBytes := hpke.NonceFromU64(nonce)
 	ct, err := sealed.SealC2S(nonceBytes[:], aad, plaintext)
 	if err != nil {
-		return 0, nil, err
+		return nil, nil, err
 	}
-	return nonce, ct, nil
+	return aad, ct, nil
 }
 
 // DecryptPush opens an encrypted push from the sequencer. aad is typically
@@ -155,9 +160,9 @@ func (s *CryptoSession) DecryptPush(nonce uint64, aad, ciphertext []byte) ([]byt
 		s.mu.Unlock()
 		return nil, ErrNotEstablished
 	}
-	if _, seen := s.seenRecvNonces[nonce]; seen {
+	if _, seen := s.seenRecvNonces[nonce]; seen || (s.recvHigh > ReplayWindow && nonce <= s.recvHigh-ReplayWindow) {
 		s.mu.Unlock()
-		return nil, fmt.Errorf("replay detected: push nonce %d already seen", nonce)
+		return nil, fmt.Errorf("replay detected: push nonce %d already seen or too old", nonce)
 	}
 	sealed := s.sealed
 	s.mu.Unlock()
@@ -173,11 +178,22 @@ func (s *CryptoSession) DecryptPush(nonce uint64, aad, ciphertext []byte) ([]byt
 		s.seenRecvNonces = make(map[uint64]struct{})
 	}
 	s.seenRecvNonces[nonce] = struct{}{}
+	if nonce > s.recvHigh {
+		s.recvHigh = nonce
+	}
+	if len(s.seenRecvNonces) > 2*ReplayWindow && s.recvHigh > ReplayWindow {
+		floor := s.recvHigh - ReplayWindow
+		for n := range s.seenRecvNonces {
+			if n <= floor {
+				delete(s.seenRecvNonces, n)
+			}
+		}
+	}
 	s.mu.Unlock()
 	return pt, nil
 }
 
-// Reset clears all session state. Call between reconnects or on rekey.
+// Reset clears all session state. Call between reconnects or on HPKE re-setup.
 func (s *CryptoSession) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -188,4 +204,5 @@ func (s *CryptoSession) Reset() {
 	s.established = false
 	s.sendCounter = 1
 	s.seenRecvNonces = nil
+	s.recvHigh = 0
 }

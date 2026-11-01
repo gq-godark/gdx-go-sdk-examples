@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -92,31 +91,6 @@ func placeClientOrderID(req PlaceOrderRequest, extra string) (string, error) {
 func withPlaceClientOrderID(opts PlaceOrderOptions, clientOrderID string) PlaceOrderOptions {
 	opts.ClientOrderID = clientOrderID
 	return opts
-}
-
-// querySymbolID picks the Get Order header symbol. The body selects the
-// order; the header still needs a symbol the edge accepts. Order: the hint
-// (place symbol), the configured default, BTC-USDC-PERP, then the lowest id.
-func querySymbolID(symbolMap map[string]int64, defaultSymbol, hint string) (uint64, error) {
-	for _, name := range []string{hint, defaultSymbol, "BTC-USDC-PERP"} {
-		if name == "" {
-			continue
-		}
-		if id, ok := symbolMap[name]; ok && id > 0 {
-			return uint64(id), nil
-		}
-	}
-	ids := make([]int64, 0, len(symbolMap))
-	for _, id := range symbolMap {
-		if id > 0 {
-			ids = append(ids, id)
-		}
-	}
-	if len(ids) == 0 {
-		return 0, errors.New("no symbol available for the Get Order header; set SymbolMap or DefaultSymbol")
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return uint64(ids[0]), nil
 }
 
 func isTerminalOrderStatus(s OrderStatus) bool {
@@ -337,6 +311,23 @@ func requestRejectErr(code *uint32, rejectText string) error {
 	return MakeOrderErrorFromCode(&c, rejectText)
 }
 
+// plainAckReject returns the decoded reject when a reply is a plain ack
+// instead of the expected body. The cleartext message_type names the body:
+// a refused batch, count or TP/SL request answers with an AckMessage.
+func plainAckReject(messageType string, pt []byte) error {
+	if messageType != "ack" {
+		return nil
+	}
+	na, _, err := ParseNodeResponseAck(pt)
+	if err != nil {
+		return err
+	}
+	if !na.Success {
+		return nodeAckRejectErr(na)
+	}
+	return newOrderError("expected a batch ack, got a plain ack", "")
+}
+
 // nodeAckRejectErr maps a failed NodeAck to an OrderError.
 func nodeAckRejectErr(ack *NodeAck) error {
 	if ack.ErrorCode != nil && *ack.ErrorCode != 0 {
@@ -362,4 +353,21 @@ func classifyGetOrderErr(err error) error {
 		return newOrderNotFoundError()
 	}
 	return err
+}
+
+// errorFrameErr is the typed error for an edge type=error frame. The edge
+// text stays in the message; a WS admit code adds its symbol and reason.
+func errorFrameErr(msg map[string]any) error {
+	text := stringValue(msg["message"])
+	if text == "" {
+		text = "request failed"
+	}
+	raw := strings.TrimSpace(stringValue(msg["error_code"]))
+	code, err := strconv.ParseUint(raw, 10, 16)
+	if err == nil {
+		if entry, ok := FindWsAdmitError(uint16(code)); ok {
+			return newOrderError(fmt.Sprintf("%s (%s, code=%d)", text, entry.Symbolic, code), entry.Symbolic, entry.Reason)
+		}
+	}
+	return MakeOrderErrorFromJSON(text, raw)
 }

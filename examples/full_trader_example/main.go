@@ -63,7 +63,6 @@ func main() {
 	fmt.Println("Order types: MARKET, LIMIT, PEG, STOP_MARKET, STOP_LIMIT")
 	fmt.Println("SlippageBps: MARKET and STOP_MARKET only. PEG cannot be post-only.")
 
-	legacyKey := envloader.First("GODARK_API_KEY", "GDX_API_KEY")
 	edge := envloader.First("GODARK_EDGE_URL", "GDX_EDGE_URL")
 	wsURL := envloader.WSOrigin(edge)
 	if wsURL == "" {
@@ -89,17 +88,13 @@ func main() {
 			CommandTimeout:       10 * time.Second,
 		},
 	}
-	if legacyKey != "" {
-		cfg.APIKey = legacyKey
-	} else {
-		apiKeyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
-		privateKey := envloader.PrivateKey()
-		if apiKeyID == "" || privateKey == "" {
-			log.Fatal("Missing credentials. Set GODARK_API_KEY_ID and GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH), or legacy GODARK_API_KEY.")
-		}
-		cfg.APIKeyID = apiKeyID
-		cfg.PrivateKey = privateKey
+	apiKeyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
+	privateKey := envloader.PrivateKey()
+	if apiKeyID == "" || privateKey == "" {
+		log.Fatal("Missing credentials. Set GODARK_API_KEY_ID and GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH).")
 	}
+	cfg.APIKeyID = apiKeyID
+	cfg.PrivateKey = privateKey
 
 	client, err := godark.NewClient(cfg)
 	if err != nil {
@@ -178,7 +173,6 @@ func main() {
 	restCfg := godark.RestClientConfig{
 		BaseURL:    envloader.HTTPOrigin(edge),
 		Account:    cfg.Account,
-		APIKey:     cfg.APIKey,
 		APIKeyID:   cfg.APIKeyID,
 		PrivateKey: cfg.PrivateKey,
 	}
@@ -446,9 +440,8 @@ func main() {
 	snapCount := drainPositionsSnapshots(client)
 	healthCount := drainHealth(client)
 	balanceCount := drainBalances(client)
-	marginCount := drainMargins(client)
+	accountCount := drainAccountSummaries(client)
 	fundingCount := drainFunding(client)
-	settleCount := drainSettlement(client)
 
 	for {
 		select {
@@ -461,8 +454,8 @@ func main() {
 leverageDrained:
 	fmt.Println(sep)
 	fmt.Println("  Session complete")
-	fmt.Printf("  Pushes: snapshots=%d  health=%d  balance=%d  margin=%d  funding=%d  settle=%d  leverage=%d\n",
-		snapCount, healthCount, balanceCount, marginCount, fundingCount, settleCount, leverageCount.Load())
+	fmt.Printf("  Pushes: snapshots=%d  health=%d  balance=%d  account=%d  funding=%d  leverage=%d\n",
+		snapCount, healthCount, balanceCount, accountCount, fundingCount, leverageCount.Load())
 	fmt.Println(sep)
 }
 
@@ -585,15 +578,16 @@ func drainBalances(c *godark.GodarkClient) int {
 	}
 }
 
-func drainMargins(c *godark.GodarkClient) int {
+func drainAccountSummaries(c *godark.GodarkClient) int {
 	count := 0
-	ch := c.MarginAlerts()
+	ch := c.AccountSummaries()
 	for {
 		select {
 		case a := <-ch:
 			count++
-			fmt.Printf("MARGIN symbol=%d  tier=%d  ratio_bps=%d\n",
-				a.SymbolID, a.Tier, a.MarginRatioBps)
+			if a.Summary != nil {
+				fmt.Printf("ACCOUNT equity=%s  available=%s\n", a.Summary.Equity, a.Summary.Available)
+			}
 		default:
 			return count
 		}
@@ -609,20 +603,6 @@ func drainFunding(c *godark.GodarkClient) int {
 			count++
 			fmt.Printf("FUND   symbol=%d  rate=%s  last=%s\n",
 				f.SymbolID, f.FundingRate, f.LastFundingRate)
-		default:
-			return count
-		}
-	}
-}
-
-func drainSettlement(c *godark.GodarkClient) int {
-	count := 0
-	ch := c.SettlementUpdates()
-	for {
-		select {
-		case s := <-ch:
-			count++
-			fmt.Printf("SETTLE batch=%d  status=%s\n", s.BatchID, s.Status)
 		default:
 			return count
 		}

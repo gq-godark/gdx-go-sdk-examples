@@ -1,74 +1,53 @@
 package godark
 
-import (
-	_ "embed"
-	"encoding/json"
-	"fmt"
-	"sync"
-)
-
-// Default symbol map is embedded at build time from `shared/symbols.json` -
-// the same file every GoDark SDK reads. The embed directive guarantees
-// recipients of the compiled module don't need to ship the JSON alongside.
-//
-//go:embed shared/symbols.json
-var embeddedSymbolsJSON []byte
-
-// hardcodedFallback is the last-resort symbol map, identical to python's
-// `_symbols._FALLBACK`. Only used if the embedded JSON ever fails to parse,
-// which would mean a build-time corruption rather than a runtime condition.
-var hardcodedSymbolsFallback = map[string]int64{
+// testSymbolMap and testInstrumentDecimals are for offline tests and mocks.
+// Connect replaces them with the live GET /api/v1/instruments catalog and
+// never falls back to them.
+var testSymbolMap = map[string]int64{
 	"BTC-USDC-PERP": 1,
 	"ETH-USDC-PERP": 2,
-	"SOL-USDC-PERP": 5,
+	"SOL-USDC-PERP": 3,
 }
 
-var (
-	defaultSymbolMapOnce sync.Once
-	defaultSymbolMap     map[string]int64
-)
+var testInstrumentDecimals = map[string]InstrumentDecimals{
+	"BTC-USDC-PERP": {PriceDecimals: 1, QuantityDecimals: 4},
+	"ETH-USDC-PERP": {PriceDecimals: 2, QuantityDecimals: 3},
+	"SOL-USDC-PERP": {PriceDecimals: 2, QuantityDecimals: 2},
+}
 
-// DefaultSymbolMap returns the canonical symbol -> symbol_id table embedded
-// from `shared/symbols.json`. The returned map is a fresh copy; callers may
-// mutate it freely.
+// DefaultSymbolMap returns a copy of the offline symbol ids for tests and
+// mocks. Live clients load the catalog from the edge on Connect.
 func DefaultSymbolMap() map[string]int64 {
-	defaultSymbolMapOnce.Do(func() {
-		defaultSymbolMap = loadDefaultSymbolMap()
-	})
-	out := make(map[string]int64, len(defaultSymbolMap))
-	for k, v := range defaultSymbolMap {
+	out := make(map[string]int64, len(testSymbolMap))
+	for k, v := range testSymbolMap {
 		out[k] = v
 	}
 	return out
 }
 
-// SymbolIDByName looks up a single canonical symbol id (perp ticker, e.g.
-// "BTC-USDC-PERP"). Returns (id, true) on hit, (0, false) on miss.
-func SymbolIDByName(name string) (int64, bool) {
-	if defaultSymbolMap == nil {
-		_ = DefaultSymbolMap()
-	}
-	id, ok := defaultSymbolMap[name]
-	return id, ok
-}
-
-func loadDefaultSymbolMap() map[string]int64 {
-	if len(embeddedSymbolsJSON) > 0 {
-		var raw map[string]int64
-		if err := json.Unmarshal(embeddedSymbolsJSON, &raw); err == nil {
-			out := make(map[string]int64, len(raw))
-			for k, v := range raw {
-				out[k] = v
-			}
-			return out
-		}
-		// Embedded JSON corrupted at build time. Fall through.
-		_ = fmt.Errorf("ignored")
-	}
-
-	out := make(map[string]int64, len(hardcodedSymbolsFallback))
-	for k, v := range hardcodedSymbolsFallback {
+// DefaultDecimalsMap returns a copy of the offline decimals for DefaultSymbolMap.
+func DefaultDecimalsMap() map[string]InstrumentDecimals {
+	out := make(map[string]InstrumentDecimals, len(testInstrumentDecimals))
+	for k, v := range testInstrumentDecimals {
 		out[k] = v
 	}
 	return out
+}
+
+// initialInstruments returns the symbol ids and decimals a client starts
+// with: a caller-supplied map (tests), or the offline map until Connect
+// loads the live catalog.
+func initialInstruments(symbolMap map[string]int64, decimalsMap map[string]InstrumentDecimals) (map[string]int64, map[string]InstrumentDecimals) {
+	if symbolMap == nil {
+		return DefaultSymbolMap(), DefaultDecimalsMap()
+	}
+	syms := make(map[string]int64, len(symbolMap))
+	for k, v := range symbolMap {
+		syms[k] = v
+	}
+	decs := make(map[string]InstrumentDecimals, len(decimalsMap))
+	for k, v := range decimalsMap {
+		decs[k] = v
+	}
+	return syms, decs
 }

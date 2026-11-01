@@ -3,7 +3,7 @@
 // It handles:
 //
 //   - The docs-wire envelope (`{id, op, args}` out; `{id, op, code, data?,
-//     message?}` in) and its translation to the legacy `{type, event, ...}`
+//     message?}` in) and its translation to the internal `{type, event, ...}`
 //     shape the client uses internally.
 //   - Authentication (login op -> auth_result frame).
 //   - HPKE setup relay (binary HpkeSetup -> HpkeSetupReply).
@@ -59,10 +59,6 @@ type Config struct {
 	MissedHeartbeatLimit int
 	// CommandTimeout: max wait for a command ack. Default 30s.
 	CommandTimeout time.Duration
-	// LegacyWire selects the legacy `{type, data}` wire envelope. The default
-	// (zero value, false) uses the docs envelope `{id, op, args}` which is
-	// what every gdx-edge deployment after `v0.x` speaks.
-	LegacyWire bool
 }
 
 func (c *Config) applyDefaults() {
@@ -83,9 +79,6 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-// useDocsWire is the boolean view the rest of the transport uses internally.
-func (c *Config) useDocsWire() bool { return !c.LegacyWire }
-
 // Message is the normalized inbound message envelope handled by the client.
 type Message = map[string]any
 
@@ -103,18 +96,22 @@ var (
 type Handlers struct {
 	OnAuthResult         func(Message)
 	OnSessionEstablished func(Message)
-	OnRekeyRequired      func(Message)
-	OnEncryptedPush      func(Message)
-	OnPublicMessage      func(Message)
-	OnStale              func(reason string)
-	OnDisconnect         func()
+	// OnSessionInvalidated: the edge dropped this connection's HPKE session
+	// (its sequencer link moved). Set up a new session.
+	OnSessionInvalidated func(Message)
+	// OnHandlerError: a handler panicked on one frame; the frame is dropped
+	// and the receive loop goes on.
+	OnHandlerError  func(error)
+	OnEncryptedPush func(Message)
+	OnPublicMessage func(Message)
+	OnStale         func(reason string)
+	OnDisconnect    func()
 }
 
 // Transport is one live WebSocket session with gdx-edge.
 type Transport struct {
 	url     string
 	config  Config
-	use     bool // docs-wire shorthand
 	handler Handlers
 
 	// connection state
@@ -170,7 +167,6 @@ func New(targetURL string, config Config, handlers Handlers) *Transport {
 	return &Transport{
 		url:      targetURL,
 		config:   config,
-		use:      config.useDocsWire(),
 		handler:  handlers,
 		byCorr:   make(map[string]chan Message),
 		byWireID: make(map[string]chan Message),
@@ -182,11 +178,6 @@ func (t *Transport) IsConnected() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.connected && t.conn != nil
-}
-
-// UseDocsWire reports the current wire envelope mode.
-func (t *Transport) UseDocsWire() bool {
-	return t.use
 }
 
 func newWireID() string {
@@ -502,11 +493,9 @@ func (t *Transport) SendSubscribe(ctx context.Context, channels []string, op str
 	}
 
 	payload := map[string]any{
+		"id":   newWireID(),
 		"op":   op,
 		"args": args,
-	}
-	if t.use {
-		payload["id"] = newWireID()
 	}
 	if err := t.SendJSON(ctx, payload); err != nil {
 		return err
@@ -528,25 +517,18 @@ func (t *Transport) SendSubscribe(ctx context.Context, channels []string, op str
 	}
 }
 
-// Authenticate sends the login op and waits for the auth_result frame. Returns
-// the parsed auth_result Message (with `account`, `session_id`, etc.).
-func (t *Transport) Authenticate(ctx context.Context, apiKey string) (Message, error) {
-	return t.authenticatePayload(ctx, t.loginPayload(map[string]any{"token": apiKey}))
-}
-
+// AuthenticateSigned sends the Ed25519-signed login op and waits for the
+// auth_result frame (with `account`, `session_id`, etc.).
 func (t *Transport) AuthenticateSigned(ctx context.Context, apiKey string, timestampMs int64, signature string) (Message, error) {
-	return t.authenticatePayload(ctx, t.loginPayload(map[string]any{
-		"api_key":   apiKey,
-		"timestamp": timestampMs,
-		"signature": signature,
-	}))
-}
-
-func (t *Transport) loginPayload(args map[string]any) any {
-	if t.use {
-		return map[string]any{"id": newWireID(), "op": "login", "args": args}
-	}
-	return map[string]any{"type": "auth", "data": args}
+	return t.authenticatePayload(ctx, map[string]any{
+		"id": newWireID(),
+		"op": "login",
+		"args": map[string]any{
+			"api_key":   apiKey,
+			"timestamp": timestampMs,
+			"signature": signature,
+		},
+	})
 }
 
 func (t *Transport) authenticatePayload(ctx context.Context, payload any) (Message, error) {
@@ -741,10 +723,10 @@ func isHex(s string) bool {
 }
 
 // FailInFlightCommands fails command waiters and leaves the socket open.
-// Rekey uses this so a place that was already written becomes an unknown
-// outcome and runs one Get Order after the new session is up.
+// HPKE re-setup uses this so a place that was already written becomes an
+// unknown outcome and runs one Get Order after the new session is up.
 func (t *Transport) FailInFlightCommands() {
-	t.rejectPending(errors.New("rekey invalidated in-flight command"))
+	t.rejectPending(errors.New("HPKE session invalidated in-flight command"))
 }
 
 // rejectPending fails any in-flight command/subscribe waiter with err.
@@ -837,7 +819,7 @@ func (t *Transport) recvLoop(ctx context.Context, conn *websocket.Conn, cancel c
 		t.noteInbound()
 
 		if websocket.MessageType(typ) == websocket.MessageBinary {
-			t.dispatchBinary(raw)
+			t.isolated(func() { t.dispatchBinary(raw) })
 			continue
 		}
 
@@ -849,8 +831,19 @@ func (t *Transport) recvLoop(ctx context.Context, conn *websocket.Conn, cancel c
 			t.replyPong(ctx, conn, msg["id"])
 			continue
 		}
-		t.dispatch(normalizeInboundMessage(msg))
+		t.isolated(func() { t.dispatch(normalizeInboundMessage(msg)) })
 	}
+}
+
+// isolated runs one frame's handler; a panic is reported and never ends the
+// receive loop.
+func (t *Transport) isolated(fn func()) {
+	defer func() {
+		if r := recover(); r != nil && t.handler.OnHandlerError != nil {
+			t.handler.OnHandlerError(fmt.Errorf("frame handler panicked: %v", r))
+		}
+	}()
+	fn()
 }
 
 // replyPong answers an edge `{"id":..,"op":"ping"}` with `{"op":"pong","id":..}`.
@@ -933,9 +926,9 @@ func (t *Transport) dispatch(msg Message) {
 			t.handler.OnSessionEstablished(msg)
 		}
 		return
-	case "rekey_required":
-		if t.handler.OnRekeyRequired != nil {
-			t.handler.OnRekeyRequired(msg)
+	case "session_invalidated":
+		if t.handler.OnSessionInvalidated != nil {
+			t.handler.OnSessionInvalidated(msg)
 		}
 		return
 	case "encrypted_push":
@@ -1092,15 +1085,10 @@ func (t *Transport) heartbeatLoop(ctx context.Context, conn *websocket.Conn) {
 			t.inboundSinceLastHeartbeat = false
 			t.livenessMu.Unlock()
 
-			var payload any
-			if t.use {
-				payload = map[string]any{
-					"id":   newWireID(),
-					"op":   "ping",
-					"args": map[string]any{},
-				}
-			} else {
-				payload = map[string]any{"type": "ping"}
+			payload := map[string]any{
+				"id":   newWireID(),
+				"op":   "ping",
+				"args": map[string]any{},
 			}
 
 			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1232,9 +1220,6 @@ func normalizeInboundMessage(msg Message) Message {
 			"established": data["established"],
 		}
 
-	case op == "session.setup" || op == "session_setup":
-		return Message{"type": "error", "message": "session.setup is not supported (HPKE WebSocket required)"}
-
 	case op == "subscribe" || op == "unsubscribe":
 		if code != 0 {
 			ch := ""
@@ -1332,8 +1317,8 @@ func normalizeInboundMessage(msg Message) Message {
 	}
 
 	if data != nil {
-		if ev, _ := data["event"].(string); ev == "rekey_required" {
-			return Message{"type": "rekey_required", "session_id": data["session_id"]}
+		if ev, _ := data["event"].(string); ev == "session_invalidated" {
+			return Message{"type": "session_invalidated"}
 		}
 
 		mt, _ := data["message_type"].(string)

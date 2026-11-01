@@ -62,8 +62,7 @@ baked in for testnet and devnet).
 Set `GODARK_EDGE_URL`, `GODARK_REST_URL`, `GODARK_ACCOUNT`
 (`4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM` on localnet), the API key id
 and private key (for example the `key_id` and `private_key` from
-`/internal/dev/api-keys`), and `GDX_HPKE_STATIC_PUBLIC_KEY`. Legacy
-`GODARK_API_KEY` is only a WebSocket login token. See the commented localnet
+`/internal/dev/api-keys`), and `GDX_HPKE_STATIC_PUBLIC_KEY`. See the commented localnet
 block in `.env.example`. Do not commit filled-in credentials.
 
 The trading examples price BTC orders from the live mark, rounded to the
