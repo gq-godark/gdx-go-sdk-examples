@@ -144,7 +144,7 @@ func responseMessageTypeString(mt int32) string {
 	case 6:
 		return "balance_and_position"
 	case 7:
-		return "account_margin_update"
+		return "account_summary_update"
 	case 8:
 		return "mass_quote_ack"
 	case 9:

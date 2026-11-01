@@ -226,10 +226,10 @@ type placeOutcomeWaiter struct {
 // GodarkClient is the encrypted trading client.
 //
 // Lifecycle: NewClient -> Connect -> (Subscribe ->) PlaceOrder / CancelOrder
-// / ModifyOrder + (OrderUpdates / OnOrderUpdate) -> Disconnect. The
-// concurrent-safety model is identical to python's: one trading command in
-// flight at a time (gated by the transport mutex); push-stream consumers
-// (channels and callbacks) run concurrently with command issuance.
+// / ModifyOrder + (OrderUpdates / OnOrderUpdate) -> Disconnect. Commands are
+// encrypted and sent in nonce order under the transport send lock and may be
+// in flight concurrently (replies match by correlation id). Push-stream
+// consumers (channels and callbacks) run concurrently with command issuance.
 type GodarkClient struct {
 	apiKeyID        string
 	privateKey      ed25519.PrivateKey
@@ -261,7 +261,7 @@ type GodarkClient struct {
 
 	// per-stream queues + callbacks
 	orderQueue              chan *OrderUpdate
-	positionQueue           chan *PositionUpdate
+	tpslQueue               chan *TpslUpdate
 	posSnapshotQueue        chan *PositionsSnapshot
 	systemHealthQueue       chan *SystemHealthUpdate
 	balanceQueue            chan *BalanceUpdate
@@ -272,7 +272,7 @@ type GodarkClient struct {
 
 	cbMu                        sync.RWMutex
 	orderCallbacks              []func(*OrderUpdate)
-	positionCallbacks           []func(*PositionUpdate)
+	tpslCallbacks               []func(*TpslUpdate)
 	snapshotCallbacks           []func(*PositionsSnapshot)
 	openOrdersSnapshotCallbacks []func(*OpenOrdersSnapshot)
 	healthCallbacks             []func(*SystemHealthUpdate)
@@ -293,12 +293,6 @@ type GodarkClient struct {
 	intentionalClose     bool
 	reconnectMu          sync.Mutex
 	reconnectInProgress  bool
-
-	// session-setup waiter
-	sessionMu               sync.Mutex
-	sessionReady            chan transport.Message
-	pendingMu               sync.Mutex
-	pendingEncryptedByNonce map[uint64]transport.Message
 
 	placeMu              sync.Mutex
 	placeOutcomeWaiters  []*placeOutcomeWaiter
@@ -360,11 +354,10 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 		placeTerminalTimeout:    terminalTimeout,
 		hpkeStaticKey:           resolveHpkeStaticPublicKey(cfg.HpkeStaticPublicKeyHex, pinEnv),
 		session:                 &session.CryptoSession{},
-		pendingEncryptedByNonce: make(map[uint64]transport.Message),
 		desiredChannels:         make(map[string]struct{}),
 		disableAutoReconnect:    cfg.DisableAutoReconnect,
 		orderQueue:              make(chan *OrderUpdate, bufSize),
-		positionQueue:           make(chan *PositionUpdate, bufSize),
+		tpslQueue:               make(chan *TpslUpdate, bufSize),
 		posSnapshotQueue:        make(chan *PositionsSnapshot, bufSize),
 		systemHealthQueue:       make(chan *SystemHealthUpdate, bufSize),
 		balanceQueue:            make(chan *BalanceUpdate, bufSize),
@@ -377,7 +370,6 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 	c.transport = transport.New(transport.EdgeURL(baseURL), cfg.Transport, transport.Handlers{
 		OnEncryptedPush:      c.handleEncryptedPush,
 		OnPublicMessage:      c.handlePublicMessage,
-		OnSessionEstablished: c.handleSessionEstablished,
 		OnSessionInvalidated: c.handleSessionInvalidated,
 		OnHandlerError:       func(err error) { c.emitError(err) },
 		OnStale:              c.handleStale,
@@ -534,9 +526,6 @@ func (c *GodarkClient) Connect(ctx context.Context) error {
 
 func (c *GodarkClient) connectSession(ctx context.Context) error {
 	c.session.Reset()
-	c.pendingMu.Lock()
-	c.pendingEncryptedByNonce = make(map[uint64]transport.Message)
-	c.pendingMu.Unlock()
 
 	// Trading on guessed ids could send an order to the wrong market.
 	if !c.userSymbolMap {
@@ -724,9 +713,6 @@ func (c *GodarkClient) disconnectInternal() error {
 	c.mu.Unlock()
 	c.transport.Disconnect()
 	c.session.Reset()
-	c.pendingMu.Lock()
-	c.pendingEncryptedByNonce = make(map[uint64]transport.Message)
-	c.pendingMu.Unlock()
 	return nil
 }
 
@@ -862,8 +848,8 @@ func (c *GodarkClient) CancelOrder(ctx context.Context, orderID string, symbol s
 		return nil, err
 	}
 	oid, err := strconv.ParseUint(orderID, 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("CancelOrder: invalid order_id %q: %w", orderID, err)
+	if err != nil || oid == 0 {
+		return nil, fmt.Errorf("CancelOrder: order_id must be a non-zero decimal, got %q", orderID)
 	}
 	return c.cancelOrderID(ctx, oid, uint64(symbolID))
 }
@@ -1046,8 +1032,8 @@ func (c *GodarkClient) ModifyOrder(ctx context.Context, orderID, symbol string, 
 		return nil, err
 	}
 	oid, err := strconv.ParseUint(orderID, 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("ModifyOrder: invalid order_id %q: %w", orderID, err)
+	if err != nil || oid == 0 {
+		return nil, fmt.Errorf("ModifyOrder: order_id must be a non-zero decimal, got %q", orderID)
 	}
 	corrID := newCorrelationID()
 	decimals, err := c.instrumentDecimals(symbol)
@@ -1262,9 +1248,9 @@ func (c *GodarkClient) Unsubscribe(ctx context.Context, channels ...string) erro
 // them).
 func (c *GodarkClient) OrderUpdates() <-chan *OrderUpdate { return c.orderQueue }
 
-// PositionUpdates returns a receive-only channel of per-symbol position
-// deltas (fills, opens, closes, funding).
-func (c *GodarkClient) PositionUpdates() <-chan *PositionUpdate { return c.positionQueue }
+// TpslUpdates returns a receive-only channel of TP/SL lifecycle updates
+// (armed, triggered, cancelled) from the orders channel.
+func (c *GodarkClient) TpslUpdates() <-chan *TpslUpdate { return c.tpslQueue }
 
 // PositionsSnapshots returns a receive-only channel of authoritative full
 // position-book batches (initial / periodic / event).
@@ -1307,10 +1293,10 @@ func (c *GodarkClient) OnOrderUpdate(cb func(*OrderUpdate)) {
 	c.cbMu.Unlock()
 }
 
-// OnPositionUpdate registers a callback for incremental position deltas.
-func (c *GodarkClient) OnPositionUpdate(cb func(*PositionUpdate)) {
+// OnTpslUpdate registers a callback for TP/SL lifecycle updates.
+func (c *GodarkClient) OnTpslUpdate(cb func(*TpslUpdate)) {
 	c.cbMu.Lock()
-	c.positionCallbacks = append(c.positionCallbacks, cb)
+	c.tpslCallbacks = append(c.tpslCallbacks, cb)
 	c.cbMu.Unlock()
 }
 
@@ -1430,21 +1416,9 @@ func (c *GodarkClient) setupHpkeSession(ctx context.Context) error {
 	return nil
 }
 
-func (c *GodarkClient) handleSessionEstablished(msg transport.Message) {
-	c.sessionMu.Lock()
-	ch := c.sessionReady
-	c.sessionMu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- msg:
-		default:
-		}
-	}
-}
-
 // handleSessionInvalidated runs when the edge's sequencer link moved to a
-// sequencer without this connection's HPKE session. The edge resubscribes
-// positions itself.
+// sequencer without this connection's HPKE session. After the new session is
+// up the client resubscribes: a resubscribe is the snapshot refresh.
 func (c *GodarkClient) handleSessionInvalidated(msg transport.Message) {
 	_ = msg
 	// Drop the session before failing waiters so recovery does not Get on
@@ -1455,6 +1429,12 @@ func (c *GodarkClient) handleSessionInvalidated(msg transport.Message) {
 	go func() {
 		if err := c.setupHpkeSession(context.Background()); err != nil {
 			c.emitError(err)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), c.commandTimeout)
+		defer cancel()
+		if err := c.resubscribeChannels(ctx); err != nil {
+			c.emitError(wrapConnectionError(fmt.Errorf("resubscribe after session_invalidated: %w", err)))
 		}
 	}()
 }
@@ -1649,27 +1629,24 @@ func (c *GodarkClient) parseOrderResponse(msg transport.Message) (*OrderAck, err
 	case "error":
 		return nil, errorFrameErr(msg)
 	case "ack":
-		if v, _ := msg["success"].(bool); !v || ackHasErrorCode(msg["error_code"]) {
-			rejectText := stringValue(msg["reject_text"])
-			rawCode := msg["error_code"]
-			if num := coerceNumericErrorCode(rawCode); num != nil {
-				return nil, MakeOrderErrorFromCode(num, rejectText)
-			}
-			ec := stringValue(rawCode)
-			reason, _ := msg["error"].(string)
-			if reason == "" {
-				reason = rejectText
-			}
-			if reason == "" {
-				reason = "order rejected"
-			}
-			return nil, MakeOrderErrorFromJSON(reason, ec)
+		// Only a sealed ack confirms a command. The edge sends a cleartext
+		// ack only to refuse one, so a cleartext success is refused.
+		if v, _ := msg["success"].(bool); v && !ackHasErrorCode(msg["error_code"]) {
+			return nil, newOrderError("cleartext success ack refused: only a sealed ack confirms a command", "")
 		}
-		return &OrderAck{
-			OrderID:  stringValue(msg["order_id"]),
-			Success:  true,
-			Sequence: stringValue(msg["sequence"]),
-		}, nil
+		rejectText := stringValue(msg["reject_text"])
+		rawCode := msg["error_code"]
+		if num := coerceNumericErrorCode(rawCode); num != nil {
+			return nil, MakeOrderErrorFromCode(num, rejectText)
+		}
+		reason, _ := msg["error"].(string)
+		if reason == "" {
+			reason = rejectText
+		}
+		if reason == "" {
+			reason = "order rejected"
+		}
+		return nil, MakeOrderErrorFromJSON(reason, stringValue(rawCode))
 	case "encrypted_push":
 		return c.decryptAckPush(msg)
 	}
@@ -1838,8 +1815,7 @@ func (c *GodarkClient) MassQuote(ctx context.Context, symbol string, legs []Mass
 }
 
 // UpdateLeverage sets per-symbol account leverage over the encrypted WebSocket session.
-// Place/mass-quote inherit this setting server-side. Always uses the legacy
-// encrypted_order frame (docs-wire has no update_leverage op).
+// Place/mass-quote inherit this setting server-side.
 func (c *GodarkClient) UpdateLeverage(ctx context.Context, symbol string, leverage int) (*OrderAck, error) {
 	if err := c.ensureReady(); err != nil {
 		return nil, err
@@ -2003,10 +1979,8 @@ func (c *GodarkClient) handlePublicMessage(msg transport.Message) {
 	for _, u := range ParseFundingRateSnapshotJSON(msg) {
 		c.dispatchFundingRateUpdate(u)
 	}
-	if bal, summary, ok := ParseCleartextAccountUpdate(msg); ok {
-		bal.Account = c.Account()
-		summary.OwnerAccount = bal.Account
-		c.dispatchBalance(bal)
+	if summary, ok := ParseCleartextAccountUpdate(msg); ok {
+		summary.OwnerAccount = c.Account()
 		c.dispatchAccountSummary(summary)
 	}
 }
@@ -2016,11 +1990,8 @@ func (c *GodarkClient) dispatchFundingRateUpdate(u *FundingRateUpdate) {
 		return
 	}
 	nonBlockingSend(c.fundingRateQueue, u)
-	c.cbMu.RLock()
-	cbs := append([]func(*FundingRateUpdate){}, c.fundingCallbacks...)
-	c.cbMu.RUnlock()
-	for _, cb := range cbs {
-		safeCallFunding(cb, u)
+	for _, cb := range callbacksOf(c, &c.fundingCallbacks) {
+		safeCall(cb, u)
 	}
 }
 
@@ -2205,62 +2176,64 @@ func (c *GodarkClient) observeOrderUpdate(update *OrderUpdate) {
 	}
 }
 
-func (c *GodarkClient) dispatchSequencerPush(parsed SequencerPush) {
+// callbacksOf copies a callback slice under cbMu, so user callbacks run
+// without the lock and may register further callbacks.
+func callbacksOf[T any](c *GodarkClient, list *[]func(T)) []func(T) {
 	c.cbMu.RLock()
 	defer c.cbMu.RUnlock()
+	return append([]func(T){}, (*list)...)
+}
 
+func (c *GodarkClient) dispatchSequencerPush(parsed SequencerPush) {
 	switch v := parsed.(type) {
 	case *OrderUpdate:
 		c.observeOrderUpdate(v)
 		nonBlockingSend(c.orderQueue, v)
-		for _, cb := range c.orderCallbacks {
-			safeCallOrder(cb, v)
+		for _, cb := range callbacksOf(c, &c.orderCallbacks) {
+			safeCall(cb, v)
 		}
-	case *PositionUpdate:
-		nonBlockingSend(c.positionQueue, v)
-		for _, cb := range c.positionCallbacks {
-			safeCallPosition(cb, v)
+	case *TpslUpdate:
+		nonBlockingSend(c.tpslQueue, v)
+		for _, cb := range callbacksOf(c, &c.tpslCallbacks) {
+			safeCall(cb, v)
 		}
 	case *PositionsSnapshot:
-		nonBlockingSend(c.posSnapshotQueue, v)
-		for _, cb := range c.snapshotCallbacks {
-			safeCallSnap(cb, v)
-		}
-		c.emitPositionRowsAsUpdates(v)
+		c.dispatchPositionsSnapshot(v)
 	case *AccountSummaryUpdate:
-		c.dispatchAccountSummaryLocked(v)
+		c.dispatchAccountSummary(v)
 	case *SystemHealthUpdate:
 		nonBlockingSend(c.systemHealthQueue, v)
-		for _, cb := range c.healthCallbacks {
-			safeCallHealth(cb, v)
+		for _, cb := range callbacksOf(c, &c.healthCallbacks) {
+			safeCall(cb, v)
 		}
 	case *BalanceAndPositionPush:
 		if v.Balance != nil {
-			c.dispatchBalanceLocked(v.Balance)
+			c.dispatchBalance(v.Balance)
 		}
 		if v.Positions != nil {
-			nonBlockingSend(c.posSnapshotQueue, v.Positions)
-			for _, cb := range c.snapshotCallbacks {
-				safeCallSnap(cb, v.Positions)
-			}
-			c.emitPositionRowsAsUpdates(v.Positions)
+			c.dispatchPositionsSnapshot(v.Positions)
 		}
 	case *LeverageSettings:
 		nonBlockingSend(c.leverageSettingsQueue, v)
-		for _, cb := range c.leverageSettingsCallbacks {
-			safeCallLeverageSettings(cb, v)
+		for _, cb := range callbacksOf(c, &c.leverageSettingsCallbacks) {
+			safeCall(cb, v)
 		}
 	case *UnknownSequencerPush:
 		// silently ignored - forward-compat contract
 	}
 }
 
+func (c *GodarkClient) dispatchPositionsSnapshot(v *PositionsSnapshot) {
+	nonBlockingSend(c.posSnapshotQueue, v)
+	for _, cb := range callbacksOf(c, &c.snapshotCallbacks) {
+		safeCall(cb, v)
+	}
+}
+
 func (c *GodarkClient) dispatchOpenOrdersSnapshot(snap *OpenOrdersSnapshot) {
-	c.cbMu.RLock()
-	defer c.cbMu.RUnlock()
 	nonBlockingSend(c.openOrdersSnapshotQueue, snap)
-	for _, cb := range c.openOrdersSnapshotCallbacks {
-		safeCallOpenOrdersSnap(cb, snap)
+	for _, cb := range callbacksOf(c, &c.openOrdersSnapshotCallbacks) {
+		safeCall(cb, snap)
 	}
 }
 
@@ -2505,9 +2478,7 @@ func resolveHpkeStaticPublicKey(explicit string, env Environment) string {
 	}
 	for _, key := range []string{
 		"GDX_HPKE_STATIC_PUBLIC_KEY",
-		"GDX_HPKE_STATIC_PUBKEY",
 		"GODARK_HPKE_STATIC_PUBLIC_KEY",
-		"VITE_GDX_HPKE_STATIC_PUBKEY",
 	} {
 		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 			return v
@@ -2593,8 +2564,7 @@ func coerceUint64(v any) uint64 {
 	case uint64:
 		return x
 	case string:
-		// Decimal-encoded u64 (used by shielded-pool's BalancesResponse
-		// because u64 doesn't roundtrip JSON safely).
+		// Decimal-encoded u64: JSON numbers cannot hold every u64 exactly.
 		if x == "" {
 			return 0
 		}
@@ -2645,98 +2615,27 @@ func nonBlockingSend[T any](ch chan T, v T) {
 	}
 }
 
-// safeCall* wrappers swallow panics from user callbacks to protect the recv
-// loop. Each variant is a thin wrapper because Go doesn't have a uniform
-// "func with any arg" type without reflection.
+// safeCallNoArg and safeCall swallow panics from user callbacks to protect
+// the recv loop.
 func safeCallNoArg(cb func()) { defer func() { _ = recover() }(); cb() }
-func safeCallOrder(cb func(*OrderUpdate), v *OrderUpdate) {
+
+func safeCall[T any](cb func(T), v T) {
 	defer func() { _ = recover() }()
 	cb(v)
-}
-func safeCallPosition(cb func(*PositionUpdate), v *PositionUpdate) {
-	defer func() { _ = recover() }()
-	cb(v)
-}
-func safeCallSnap(cb func(*PositionsSnapshot), v *PositionsSnapshot) {
-	defer func() { _ = recover() }()
-	cb(v)
-}
-func safeCallHealth(cb func(*SystemHealthUpdate), v *SystemHealthUpdate) {
-	defer func() { _ = recover() }()
-	cb(v)
-}
-func safeCallBalance(cb func(*BalanceUpdate), v *BalanceUpdate) {
-	defer func() { _ = recover() }()
-	cb(v)
-}
-func (c *GodarkClient) emitPositionRowsAsUpdates(snapshot *PositionsSnapshot) {
-	if snapshot == nil {
-		return
-	}
-	for _, row := range snapshot.Rows {
-		update := &PositionUpdate{
-			Account:      snapshot.Account,
-			SymbolID:     row.SymbolID,
-			Side:         row.Side,
-			UpdateType:   PositionUpdateTypeSnapshot,
-			Size:         row.Size,
-			EntryPrice:   row.EntryPrice,
-			PreviousSize: "0",
-			FillPrice:    row.MarkPrice,
-			FillQty:      "0",
-			Timestamp:    snapshot.ServerTimestamp,
-		}
-		if update.FillPrice == "" {
-			update.FillPrice = "0"
-		}
-		nonBlockingSend(c.positionQueue, update)
-		for _, cb := range c.positionCallbacks {
-			safeCallPosition(cb, update)
-		}
-	}
 }
 
 func (c *GodarkClient) dispatchBalance(v *BalanceUpdate) {
-	c.cbMu.RLock()
-	defer c.cbMu.RUnlock()
-	c.dispatchBalanceLocked(v)
-}
-
-func (c *GodarkClient) dispatchBalanceLocked(v *BalanceUpdate) {
 	nonBlockingSend(c.balanceQueue, v)
-	for _, cb := range c.balanceCallbacks {
-		safeCallBalance(cb, v)
+	for _, cb := range callbacksOf(c, &c.balanceCallbacks) {
+		safeCall(cb, v)
 	}
 }
 
 func (c *GodarkClient) dispatchAccountSummary(v *AccountSummaryUpdate) {
-	c.cbMu.RLock()
-	defer c.cbMu.RUnlock()
-	c.dispatchAccountSummaryLocked(v)
-}
-
-func (c *GodarkClient) dispatchAccountSummaryLocked(v *AccountSummaryUpdate) {
 	nonBlockingSend(c.accountSummaryQueue, v)
-	for _, cb := range c.accountSummaryCallbacks {
-		safeCallAccountSummary(cb, v)
+	for _, cb := range callbacksOf(c, &c.accountSummaryCallbacks) {
+		safeCall(cb, v)
 	}
-}
-
-func safeCallAccountSummary(cb func(*AccountSummaryUpdate), v *AccountSummaryUpdate) {
-	defer func() { _ = recover() }()
-	cb(v)
-}
-func safeCallFunding(cb func(*FundingRateUpdate), v *FundingRateUpdate) {
-	defer func() { _ = recover() }()
-	cb(v)
-}
-func safeCallLeverageSettings(cb func(*LeverageSettings), v *LeverageSettings) {
-	defer func() { _ = recover() }()
-	cb(v)
-}
-func safeCallOpenOrdersSnap(cb func(*OpenOrdersSnapshot), v *OpenOrdersSnapshot) {
-	defer func() { _ = recover() }()
-	cb(v)
 }
 
 // symbolRef is a header partition key for a book request.

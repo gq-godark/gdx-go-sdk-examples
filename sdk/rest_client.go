@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -30,14 +29,6 @@ const defaultRestBaseURL = "https://api.godark-dex.com"
 // GDX_ACCOUNT. WebSocket login still returns the account in auth_result.
 const LocalnetAccount = "4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM"
 
-// REST-local HPKE sequencer pins (Track A). Do not fill client.go
-// testnetHpkeStaticPublicKeyHex / devnetHpkeStaticPublicKeyHex here — those
-// are reserved for the separate WS pin PR.
-const (
-	restTestnetHpkeStaticPublicKeyHex = "a9fdd7f26c0de36d82811e9fe1df2509960cd5b25eef037355e209b9222bea7d"
-	restDevnetHpkeStaticPublicKeyHex  = "a6807e2f6cd04b54cc19be2fd4faea2a1239f1e2896912d91222678ab54cdd45"
-)
-
 // RestClientConfig is the constructor input for NewRestClient. APIKeyID and
 // PrivateKey sign every protected request; omit both for public reads only.
 type RestClientConfig struct {
@@ -57,9 +48,9 @@ type RestClientConfig struct {
 	Account string
 
 	// HpkeStaticPublicKeyHex pins the sequencer's 32-byte X25519 HPKE key for
-	// one-shot REST encryption. Preference: this field → env vars (same list
-	// as resolveHpkeStaticPublicKey) → REST-local baked pin for Environment
-	// (or URL-inferred environment). Localnet has no baked pin.
+	// one-shot REST encryption. Preference: this field → GDX_ /
+	// GODARK_HPKE_STATIC_PUBLIC_KEY → baked pin for Environment (or the
+	// URL-inferred environment). Localnet has no baked pin.
 	HpkeStaticPublicKeyHex string
 
 	// Environment selects the deployment for HPKE pin baking when
@@ -145,7 +136,7 @@ func NewRestClient(cfg RestClientConfig) (*GodarkRestClient, error) {
 		instrumentDecs: decimalsMap,
 		userSymbolMap:  cfg.SymbolMap != nil,
 		http:           rest.New(base, cfg.HTTPClient),
-		hpkePinHex:     resolveRestHpkePin(cfg.HpkeStaticPublicKeyHex, env),
+		hpkePinHex:     resolveHpkeStaticPublicKey(cfg.HpkeStaticPublicKeyHex, env),
 		fallback:       resolveAccount(cfg.Account),
 	}
 	c.nextRequestID.Store(1)
@@ -328,17 +319,16 @@ func (c *GodarkRestClient) CancelOrder(ctx context.Context, orderID, symbol stri
 	if err != nil {
 		return nil, err
 	}
-	oid, err := strconv.ParseUint(orderID, 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("CancelOrder: invalid order_id %q: %w", orderID, err)
+	oid, err := strconv.ParseUint(strings.TrimSpace(orderID), 10, 64)
+	if err != nil || oid == 0 {
+		return nil, fmt.Errorf("CancelOrder: order_id must be a non-zero decimal, got %q", orderID)
 	}
 	return c.cancelOrderID(ctx, oid, uint64(symbolID))
 }
 
 // CancelOrderByClientID loads the private order by client id, then cancels
-// the venue order id on the row's symbol. symbol is kept for source
-// A terminal row (FILLED, CANCELLED, REJECTED,
-// TRIGGERED) returns OrderError ORDER_NOT_CANCELLABLE and sends no cancel.
+// the venue order id on the row's symbol. A terminal row (FILLED, CANCELLED,
+// REJECTED, TRIGGERED) returns OrderError ORDER_NOT_CANCELLABLE and sends no cancel.
 func (c *GodarkRestClient) CancelOrderByClientID(ctx context.Context, clientOrderID string) (*OrderAck, error) {
 	row, err := c.GetOrderByClientID(ctx, clientOrderID)
 	if err != nil {
@@ -607,8 +597,7 @@ func (c *GodarkRestClient) BatchModify(ctx context.Context, symbol string, legs 
 }
 
 // UpdateLeverage sends an encrypted leverage update via `POST /api/v1/leverage`.
-// The JSON header must include `leverage` so the edge can update its DB cache
-// and fan out WS pushes on success.
+// The leverage travels only in the sealed body.
 func (c *GodarkRestClient) UpdateLeverage(ctx context.Context, symbol string, leverage int) (*OrderAck, error) {
 	if err := c.ensureReady(); err != nil {
 		return nil, err
@@ -802,19 +791,15 @@ func (c *GodarkRestClient) parseAck(raw map[string]any, sealed *hpke.SealedSessi
 		}
 		return c.decryptRestAck(raw, sealed)
 	}
-	if v, ok := raw["success"].(bool); (ok && !v) || ackHasErrorCode(raw["error_code"]) {
-		ec := stringValue(raw["error_code"])
-		reason, _ := raw["error"].(string)
-		if reason == "" {
-			reason = "order rejected"
-		}
-		return nil, MakeOrderErrorFromJSON(reason, ec)
+	// Only a sealed ack confirms a command. A cleartext reply is a refusal.
+	if v, _ := raw["success"].(bool); v && !ackHasErrorCode(raw["error_code"]) {
+		return nil, newOrderError("cleartext success ack refused: only a sealed ack confirms a command", "")
 	}
-	return &OrderAck{
-		OrderID:  stringValue(raw["order_id"]),
-		Success:  true,
-		Sequence: stringValue(raw["sequence"]),
-	}, nil
+	reason, _ := raw["error"].(string)
+	if reason == "" {
+		reason = "order rejected"
+	}
+	return nil, MakeOrderErrorFromJSON(reason, stringValue(raw["error_code"]))
 }
 
 func (c *GodarkRestClient) decryptRestPlaintext(msg map[string]any, sealed *hpke.SealedSession) ([]byte, error) {
@@ -1039,32 +1024,6 @@ func inferEnvironmentFromRestURL(base string) Environment {
 	return EnvironmentTestnet
 }
 
-// resolveRestHpkePin resolves the REST HPKE pin: explicit → env vars → REST-local
-// baked testnet/devnet constants. Localnet returns "" (env/explicit required).
-func resolveRestHpkePin(explicit string, env Environment) string {
-	if v := strings.TrimSpace(explicit); v != "" {
-		return v
-	}
-	for _, key := range []string{
-		"GDX_HPKE_STATIC_PUBLIC_KEY",
-		"GDX_HPKE_STATIC_PUBKEY",
-		"GODARK_HPKE_STATIC_PUBLIC_KEY",
-		"VITE_GDX_HPKE_STATIC_PUBKEY",
-	} {
-		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-			return v
-		}
-	}
-	switch env.normalize() {
-	case EnvironmentTestnet:
-		return restTestnetHpkeStaticPublicKeyHex
-	case EnvironmentDevnet:
-		return restDevnetHpkeStaticPublicKeyHex
-	default:
-		return ""
-	}
-}
-
 func resolveRestBaseURL(explicit string) string {
 	if v := strings.TrimSpace(explicit); v != "" {
 		return strings.TrimRight(v, "/")
@@ -1099,8 +1058,3 @@ func wsOriginToHTTPRest(wsURL string) string {
 	}
 	return u
 }
-
-// Make sure url import isn't dead-stripped (helps in builds where the only
-// reference is inside an unused branch). Compiler would have flagged it
-// otherwise; this assertion is a no-op at runtime.
-var _ = url.PathEscape

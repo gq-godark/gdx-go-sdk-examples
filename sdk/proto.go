@@ -7,7 +7,6 @@ package godark
 // to maintain wire compatibility with the python / rust / js SDKs.
 
 import (
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math/big"
@@ -32,7 +31,7 @@ import (
 type SequencerPush interface{ isSequencerPush() }
 
 func (*OrderUpdate) isSequencerPush()            {}
-func (*PositionUpdate) isSequencerPush()         {}
+func (*TpslUpdate) isSequencerPush()             {}
 func (*PositionsSnapshot) isSequencerPush()      {}
 func (*SystemHealthUpdate) isSequencerPush()     {}
 func (*BalanceAndPositionPush) isSequencerPush() {}
@@ -44,29 +43,25 @@ func (*UnknownSequencerPush) isSequencerPush()   {}
 // Helpers
 // ---------------------------------------------------------------------------
 
-// correlationIDToUint64 converts a 16-byte big-endian correlation id to
-// uint64 (truncated to the low 8 bytes, matching python's int conversion
-// truncation for the documented uint64 ceiling).
-func correlationIDToUint64(raw []byte) uint64 {
-	if len(raw) == 0 {
-		return 0
+// correlationIDHex decodes a sequencer-body correlation id (little-endian
+// u128) into 32 lowercase hex digits of the value, the same key the request
+// header carries. Empty or zero is "".
+func correlationIDHex(raw []byte) string {
+	if len(raw) == 0 || len(raw) > 16 {
+		return ""
 	}
-	if len(raw) >= 8 {
-		return binary.BigEndian.Uint64(raw[len(raw)-8:])
+	var be [16]byte
+	zero := true
+	for i, b := range raw {
+		be[15-i] = b
+		if b != 0 {
+			zero = false
+		}
 	}
-	var b [8]byte
-	copy(b[8-len(raw):], raw)
-	return binary.BigEndian.Uint64(b[:])
-}
-
-// correlationIDBigInt returns the full u128 correlation id as *big.Int so
-// callers who care about the full width can read it. The on-wire format is
-// big-endian.
-func correlationIDBigInt(raw []byte) *big.Int {
-	if len(raw) == 0 {
-		return new(big.Int)
+	if zero {
+		return ""
 	}
-	return new(big.Int).SetBytes(raw)
+	return hex.EncodeToString(be[:])
 }
 
 // correlationIDBodyBytes converts canonical big-endian u128 bytes to the
@@ -392,12 +387,12 @@ func BuildCancelOrderRequest(orderID uint64, userUUID []byte, symbolID uint64, c
 }
 
 // BuildUpdateLeverageRequest serializes a bare UpdateLeverageRequest for the
-// HPKE-sealed body. Leverage is clamped to max(1, floor(value)).
+// HPKE-sealed body. A leverage below 1 is refused.
 func BuildUpdateLeverageRequest(userUUID []byte, symbolID uint64, leverage int, correlationID []byte) ([]byte, error) {
-	lev := leverage
-	if lev < 1 {
-		lev = 1
+	if leverage < 1 || int64(leverage) > int64(^uint32(0)) {
+		return nil, fmt.Errorf("leverage must be between 1 and %d, got %d", ^uint32(0), leverage)
 	}
+	lev := leverage
 	ul := &sequencerpb.UpdateLeverageRequest{
 		Account:       userUUID,
 		SymbolId:      symbolID,
@@ -467,14 +462,6 @@ func BuildGetOrderRequest(userUUID, correlationID []byte, orderID uint64, client
 // ORDER_NOT_FOUND is authoritative only when carried by an explicit ack.
 func ParsePrivateGetOrder(messageType string, plaintext []byte) (*OrderRow, error) {
 	mt := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(messageType)), "-", "_")
-	if mt == "ack" || mt == "get_order" || mt == "" {
-		// Field 2 of GetOrderReply is the order. The legacy NodeResponse
-		// unwrapper reads that same tag as a fill, so the ack parser says
-		// the body is not an ack. The bytes are the private order.
-		if row, err := orderRowFromGetOrderReply(plaintext); err == nil && row != nil && row.OrderID != "" {
-			return row, nil
-		}
-	}
 	switch mt {
 	case "ack":
 		return nil, orderResultFromAckPlaintext(plaintext)
@@ -526,7 +513,7 @@ func orderRowFromProto(row *sequencerpb.OrderRow) *OrderRow {
 		RemainingQty:  row.GetRemainingQty(),
 		Leverage:      int32(row.GetLeverage()),
 		Timestamp:     row.GetTimestamp(),
-		CorrelationID: correlationIDToUint64(row.GetCorrelationId()),
+		CorrelationID: correlationIDHex(row.GetCorrelationId()),
 		ReduceOnly:    row.GetReduceOnly(),
 		PostOnly:      row.GetPostOnly(),
 		ClientOrderID: row.GetClientOrderId(),
@@ -852,12 +839,7 @@ func BuildResponseHeaderAADWithConn(userUUID []byte, messageType string, bodyLen
 }
 
 func normalizeExpectedSnapshotVariant(messageType string) string {
-	switch strings.ReplaceAll(messageType, "-", "_") {
-	case "account_margin", "account_margin_update", "account_update":
-		return "account_summary_update"
-	default:
-		return strings.ReplaceAll(messageType, "-", "_")
-	}
+	return strings.ReplaceAll(messageType, "-", "_")
 }
 
 // resolveRestPayload names a reply body by its cleartext message_type; the
@@ -1020,23 +1002,7 @@ func ParseBatchCancelAck(data []byte) (*BatchCancelAck, bool, error) {
 
 // ParseOpenOrdersSnapshot decodes an OpenOrdersSnapshot.
 func ParseOpenOrdersSnapshot(data []byte) (*OpenOrdersSnapshot, error) {
-	variant, payload := resolveRestPayload(data, "open_orders_snapshot")
-	expected := "open_orders_snapshot"
-	if variant == expected {
-		return unmarshalOpenOrdersSnapshot(payload)
-	}
-	if variant == "ack" {
-		var ack sequencerpb.AckMessage
-		if err := proto.Unmarshal(payload, &ack); err == nil {
-			return nil, fmt.Errorf("expected open_orders_snapshot, got ack")
-		}
-	}
-	if variant != expected {
-		if snap, err := unmarshalOpenOrdersSnapshot(data); err == nil {
-			return snap, nil
-		}
-	}
-	return nil, fmt.Errorf("expected open_orders_snapshot, got %s", variant)
+	return unmarshalOpenOrdersSnapshot(data)
 }
 
 func unmarshalOpenOrdersSnapshot(payload []byte) (*OpenOrdersSnapshot, error) {
@@ -1044,11 +1010,19 @@ func unmarshalOpenOrdersSnapshot(payload []byte) (*OpenOrdersSnapshot, error) {
 	if err := proto.Unmarshal(payload, &s); err != nil {
 		return nil, err
 	}
+	// A refused request is its code, not an empty book.
+	if s.ErrorCode != nil {
+		code := int32(*s.ErrorCode)
+		return nil, MakeOrderErrorFromCode(&code, s.GetRejectText())
+	}
 	rows := make([]OpenOrderRow, 0, len(s.Rows))
 	for _, r := range s.Rows {
 		if r == nil {
 			continue
 		}
+		side, _ := sideEnumFromProto(int32(r.Side))
+		status, _ := orderStatusEnumFromProto(int32(r.OrderStatus))
+		orderType, _ := orderTypeEnumFromProto(int32(r.OrderType))
 		rows = append(rows, OpenOrderRow{
 			OrderID:      fmt.Sprintf("%d", r.OrderId),
 			SymbolID:     int64(r.SymbolId),
@@ -1056,12 +1030,16 @@ func unmarshalOpenOrdersSnapshot(payload []byte) (*OpenOrdersSnapshot, error) {
 			Price:        r.Price,
 			Quantity:     r.Quantity,
 			RemainingQty: r.RemainingQty,
+			FilledQty:    r.FilledQty,
+			Side:         side,
+			Status:       status,
+			OrderType:    orderType,
 		})
 	}
 	return &OpenOrdersSnapshot{
 		Rows:            rows,
 		ServerTimestamp: s.ServerTimestamp,
-		CorrelationID:   correlationIDToUint64(s.CorrelationId),
+		CorrelationID:   correlationIDHex(s.CorrelationId),
 	}, nil
 }
 
@@ -1074,7 +1052,7 @@ func ParseAccountSummaryUpdate(msg *sequencerpb.AccountSummaryUpdate) *AccountSu
 	out := &AccountSummaryUpdate{
 		OwnerAccount:    accountBytesToString(msg.Account),
 		ServerTimestamp: msg.ServerTimestamp,
-		CorrelationID:   correlationIDToUint64(msg.CorrelationId),
+		CorrelationID:   correlationIDHex(msg.CorrelationId),
 		AsOfTx:          msg.AsOfTx,
 	}
 	if a := msg.Summary; a != nil {
@@ -1112,11 +1090,11 @@ func jsonStringField(m map[string]any, key string) string {
 
 // ParseCleartextAccountUpdate maps a plaintext WebSocket account_update.
 // summary is an AccountSummary object or JSON null. Null means unknown:
-// Summary is nil and balance is empty. The frame has no risk object.
-func ParseCleartextAccountUpdate(msg map[string]any) (*BalanceUpdate, *AccountSummaryUpdate, bool) {
+// Summary is nil. The frame has no risk object and no balance update.
+func ParseCleartextAccountUpdate(msg map[string]any) (*AccountSummaryUpdate, bool) {
 	typ, _ := msg["type"].(string)
 	if typ != "account_update" {
-		return nil, nil, false
+		return nil, false
 	}
 	ts := coerceUint64(msg["timestamp"])
 	var summary *AccountSummary
@@ -1137,18 +1115,11 @@ func ParseCleartextAccountUpdate(msg map[string]any) (*BalanceUpdate, *AccountSu
 			}
 		}
 	}
-	balance := ""
-	if summary != nil {
-		balance = summary.CashBalance
-	}
-	return &BalanceUpdate{
-			Timestamp: ts,
-			Balance:   balance,
-		}, &AccountSummaryUpdate{
-			ServerTimestamp: ts,
-			Summary:         summary,
-			AsOfTx:          coerceUint64(msg["as_of_tx"]),
-		}, true
+	return &AccountSummaryUpdate{
+		ServerTimestamp: ts,
+		Summary:         summary,
+		AsOfTx:          coerceUint64(msg["as_of_tx"]),
+	}, true
 }
 
 // ParsePositionsSnapshotFromNodeResponse decodes positions snapshot REST plaintext.
@@ -1184,13 +1155,7 @@ func ParseNodeResponseVariant(data []byte, messageType ...string) (*NodeResponse
 		expected = normalizeExpectedSnapshotVariant(messageType[0])
 	}
 	variant, payload := resolveRestPayload(data, expected)
-	result, err := decodeNodeResponseVariant(data, variant, payload)
-	if err != nil && expected != "" && variant != expected {
-		if retry, retryErr := decodeNodeResponseVariant(data, expected, data); retryErr == nil {
-			return retry, nil
-		}
-	}
-	return result, err
+	return decodeNodeResponseVariant(data, variant, payload)
 }
 
 func decodeNodeResponseVariant(data []byte, variant string, payload []byte) (*NodeResponseVariant, error) {
@@ -1216,7 +1181,7 @@ func decodeNodeResponseVariant(data []byte, variant string, payload []byte) (*No
 			Kind:      "positions_snapshot",
 			Positions: ParsePositionsSnapshot(&s),
 		}, nil
-	case "account_summary_update", "account_margin_update", "account_update":
+	case "account_summary_update":
 		var s sequencerpb.AccountSummaryUpdate
 		if err := proto.Unmarshal(payload, &s); err != nil {
 			return nil, err
@@ -1482,18 +1447,10 @@ func ParseOrderUpdate(data []byte) (*OrderUpdate, error) {
 		return nil, err
 	}
 
+	// An unknown wire value stays empty; it is never guessed as BUY / NEW / OPEN.
 	side, _ := sideEnumFromProto(int32(msg.Side))
-	if side == "" {
-		side = SideBuy
-	}
 	status, _ := orderStatusEnumFromProto(int32(msg.OrderStatus))
-	if status == "" {
-		status = OrderStatusNew
-	}
 	updateType, _ := orderUpdateTypeEnumFromProto(int32(msg.MessageType))
-	if updateType == "" {
-		updateType = OrderUpdateTypeOpen
-	}
 
 	var cancelReason CancelReason
 	if msg.CancelReason != nil {
@@ -1524,7 +1481,7 @@ func ParseOrderUpdate(data []byte) (*OrderUpdate, error) {
 		Msg:           msg.GetMsg(),
 		ReduceOnly:    msg.ReduceOnly,
 		PostOnly:      msg.PostOnly,
-		CorrelationID: correlationIDToUint64(msg.CorrelationId),
+		CorrelationID: correlationIDHex(msg.CorrelationId),
 		Timestamp:     msg.Timestamp,
 		Leverage:      int32(msg.Leverage),
 	}
@@ -1557,9 +1514,6 @@ func parsePositionsSnapshotSource(v commonpb.PositionsSnapshotSource) PositionsS
 
 func parsePositionRow(row *sequencerpb.PositionRow) PositionRow {
 	side, _ := sideEnumFromProto(int32(row.Side))
-	if side == "" {
-		side = SideBuy
-	}
 	out := PositionRow{
 		SymbolID:   int64(row.SymbolId),
 		Side:       side,
@@ -1597,7 +1551,7 @@ func ParsePositionsSnapshot(msg *sequencerpb.PositionsSnapshot) *PositionsSnapsh
 		Source:          parsePositionsSnapshotSource(msg.Source),
 	}
 	if len(msg.CorrelationId) > 0 {
-		out.CorrelationID = correlationIDToUint64(msg.CorrelationId)
+		out.CorrelationID = correlationIDHex(msg.CorrelationId)
 	}
 	return out
 }
@@ -1673,20 +1627,51 @@ func ParseSequencerToEdgeMessage(data []byte, messageType string) (SequencerPush
 			return nil, err
 		}
 		return ParseLeverageSettings(&ls), nil
-	case "account_summary_update", "account_margin_update", "account_update":
+	case "account_summary_update":
 		var margin sequencerpb.AccountSummaryUpdate
 		if err := proto.Unmarshal(data, &margin); err != nil {
 			return nil, err
 		}
 		return ParseAccountSummaryUpdate(&margin), nil
+	case "tpsl_update":
+		var u sequencerpb.TpslUpdate
+		if err := proto.Unmarshal(data, &u); err != nil {
+			return nil, err
+		}
+		return parseTpslUpdate(&u), nil
 	default:
 		return &UnknownSequencerPush{OneofField: messageType}, nil
 	}
 }
 
-// _ keeps math/big import used (correlation_id helpers are exported via
-// correlationIDBigInt for callers that need the full u128 view).
-var _ = big.NewInt
+var tpslLegNames = map[commonpb.TpslLeg]string{
+	commonpb.TpslLeg_TPSL_LEG_TAKE_PROFIT: "TAKE_PROFIT",
+	commonpb.TpslLeg_TPSL_LEG_STOP_LOSS:   "STOP_LOSS",
+}
+
+var tpslKindNames = map[commonpb.TpslKind]string{
+	commonpb.TpslKind_TPSL_KIND_ORDER:    "ORDER",
+	commonpb.TpslKind_TPSL_KIND_POSITION: "POSITION",
+}
+
+func parseTpslUpdate(u *sequencerpb.TpslUpdate) *TpslUpdate {
+	side, _ := sideEnumFromProto(int32(u.PositionSide))
+	out := &TpslUpdate{
+		ParentOrderID: strconv.FormatUint(u.ParentOrderId, 10),
+		Account:       accountBytesToString(u.Account),
+		SymbolID:      int64(u.SymbolId),
+		PositionSide:  side,
+		TakeProfit:    u.GetTakeProfit(),
+		StopLoss:      u.GetStopLoss(),
+		Status:        tpslStatusName(u.Status),
+		Kind:          tpslKindNames[u.Kind],
+		Timestamp:     u.Timestamp,
+	}
+	if u.FiredLeg != nil {
+		out.FiredLeg = tpslLegNames[u.GetFiredLeg()]
+	}
+	return out
+}
 
 // ParseFundingRateSnapshotJSON decodes public WS funding_rate_snapshot rows.
 func ParseFundingRateSnapshotJSON(obj map[string]any) []*FundingRateUpdate {

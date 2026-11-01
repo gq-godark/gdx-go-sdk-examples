@@ -140,9 +140,9 @@ func (t *Transport) doJSON(ctx context.Context, method, path string, signer *Sig
 
 // doJSONRaw issues a request and returns the parsed top-level JSON
 // object as-is, WITHOUT unwrapping the docs `{code, data, ...}`
-// envelope. Use this only for endpoints that intentionally return their
-// payload at the response root (e.g. legacy / non-docs APIs like
-// shielded-pool, auth/me). Status >= 400 still surfaces as an error.
+// envelope. Use this only for endpoints that return their payload at the
+// response root (the public market-data reads). Status >= 400 still
+// surfaces as an error.
 func (t *Transport) doJSONRaw(ctx context.Context, method, path string, signer *Signer, body any, query url.Values) (map[string]any, error) {
 	v, err := t.doJSONValue(ctx, method, path, signer, body, query)
 	if err != nil {

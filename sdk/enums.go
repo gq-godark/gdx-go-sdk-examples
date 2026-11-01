@@ -59,17 +59,6 @@ const (
 	OrderUpdateTypeAck OrderUpdateType = "ACK"
 )
 
-type PositionUpdateType string
-
-const (
-	PositionUpdateTypeSnapshot       PositionUpdateType = "SNAPSHOT"
-	PositionUpdateTypeOpen           PositionUpdateType = "OPEN"
-	PositionUpdateTypeIncrease       PositionUpdateType = "INCREASE"
-	PositionUpdateTypeDecrease       PositionUpdateType = "DECREASE"
-	PositionUpdateTypeClose          PositionUpdateType = "CLOSE"
-	PositionUpdateTypeFundingApplied PositionUpdateType = "FUNDING_APPLIED"
-)
-
 type CancelReason string
 
 const (
@@ -179,15 +168,6 @@ var orderUpdateTypeFromProto = map[int32]OrderUpdateType{
 	7: OrderUpdateTypeCancelRejected,
 	8: OrderUpdateTypeModifyRejected,
 	9: OrderUpdateTypeAck,
-}
-
-var positionUpdateTypeFromProto = map[int32]PositionUpdateType{
-	1: PositionUpdateTypeSnapshot,
-	2: PositionUpdateTypeOpen,
-	3: PositionUpdateTypeIncrease,
-	4: PositionUpdateTypeDecrease,
-	5: PositionUpdateTypeClose,
-	6: PositionUpdateTypeFundingApplied,
 }
 
 var cancelReasonFromProto = map[int32]CancelReason{
@@ -323,10 +303,6 @@ func orderStatusEnumFromProto(v int32) (OrderStatus, bool) {
 }
 func orderUpdateTypeEnumFromProto(v int32) (OrderUpdateType, bool) {
 	s, ok := orderUpdateTypeFromProto[v]
-	return s, ok
-}
-func positionUpdateTypeEnumFromProto(v int32) (PositionUpdateType, bool) {
-	s, ok := positionUpdateTypeFromProto[v]
 	return s, ok
 }
 func cancelReasonEnumFromProto(v int32) (CancelReason, bool) {

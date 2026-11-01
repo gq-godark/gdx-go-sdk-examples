@@ -159,7 +159,6 @@ func main() {
 	// Initial settling window: the sequencer pushes a PositionsSnapshot
 	// immediately after the trading session establishes.
 	time.Sleep(200 * time.Millisecond)
-	drainPositionUpdates(client)
 	drainPositionsSnapshots(client)
 
 	// Leverage is per-symbol account state (not a PlaceOrder/MassQuote field).
@@ -503,20 +502,6 @@ func drainOrderUpdates(c *godark.GodarkClient, label string) {
 				fmt.Printf("  (%d order update(s) %s)\n", count, label)
 			}
 			return
-		}
-	}
-}
-
-func drainPositionUpdates(c *godark.GodarkClient) int {
-	count := 0
-	ch := c.PositionUpdates()
-	for {
-		select {
-		case p := <-ch:
-			count++
-			fmt.Printf("POS    side=%s  size=%s  entry=%s\n", p.Side, p.Size, p.EntryPrice)
-		default:
-			return count
 		}
 	}
 }

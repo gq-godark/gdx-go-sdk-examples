@@ -94,8 +94,7 @@ var (
 
 // Handlers are the callbacks the client registers for unsolicited frames.
 type Handlers struct {
-	OnAuthResult         func(Message)
-	OnSessionEstablished func(Message)
+	OnAuthResult func(Message)
 	// OnSessionInvalidated: the edge dropped this connection's HPKE session
 	// (its sequencer link moved). Set up a new session.
 	OnSessionInvalidated func(Message)
@@ -876,19 +875,7 @@ func (t *Transport) dispatchBinary(raw []byte) {
 			"conn_id":     reply.GetConnId(),
 			"established": reply.GetEstablished(),
 		}
-		t.sessionMu.Lock()
-		ch := t.pendingSession
-		t.sessionMu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- msg:
-			default:
-			}
-			return
-		}
-		if t.handler.OnSessionEstablished != nil {
-			t.handler.OnSessionEstablished(msg)
-		}
+		t.deliverHpkeSetupReply(msg)
 	case wire.DecodedEncryptedPush:
 		if decoded.EncryptedPush == nil {
 			return
@@ -900,6 +887,20 @@ func (t *Transport) dispatchBinary(raw []byte) {
 		if t.handler.OnEncryptedPush != nil {
 			t.handler.OnEncryptedPush(msg)
 		}
+	}
+}
+
+// deliverHpkeSetupReply completes the SendHpkeSetup waiter (binary or JSON reply).
+func (t *Transport) deliverHpkeSetupReply(msg Message) {
+	t.sessionMu.Lock()
+	ch := t.pendingSession
+	t.sessionMu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- msg:
+	default:
 	}
 }
 
@@ -916,15 +917,8 @@ func (t *Transport) dispatch(msg Message) {
 			t.handler.OnAuthResult(msg)
 		}
 		return
-	case "session_established":
-		if t.handler.OnSessionEstablished != nil {
-			t.handler.OnSessionEstablished(msg)
-		}
-		return
 	case "hpke_setup_reply":
-		if t.handler.OnSessionEstablished != nil {
-			t.handler.OnSessionEstablished(msg)
-		}
+		t.deliverHpkeSetupReply(msg)
 		return
 	case "session_invalidated":
 		if t.handler.OnSessionInvalidated != nil {
@@ -1191,7 +1185,7 @@ func normalizeInboundMessage(msg Message) Message {
 				"success": true,
 			}
 			for _, k := range []string{
-				"account", "user_uuid", "account_id", "session_id",
+				"account", "account_id", "session_id",
 				"token_expires_at", "conn_id",
 			} {
 				if v, ok := data[k]; ok {
@@ -1249,16 +1243,14 @@ func normalizeInboundMessage(msg Message) Message {
 		}
 		return Message{"type": "ack", "success": true}
 
-	case op == "order.place" || op == "order.cancel" || op == "order.modify" ||
-		op == "order.mass_quote" || op == "order.batch_cancel" || op == "order.batch_modify" ||
-		op == "order.encrypted":
+	case op == "order.encrypted":
 		// Edge replies to a binary encrypted order echo op order.encrypted
 		// with id = the decimal header correlation id.
 		var corr any
 		if data != nil {
 			corr = data["correlation_id"]
 		}
-		if corr == nil && op == "order.encrypted" && wireID != "" && isAllDigits(wireID) {
+		if corr == nil && wireID != "" && isAllDigits(wireID) {
 			corr = wireID
 		}
 		if code != 0 {
@@ -1304,14 +1296,12 @@ func normalizeInboundMessage(msg Message) Message {
 				}
 			}
 		}
-		out := Message{"type": "ack", "wire_id": wireID}
+		// A cleartext reply only ever refuses a command; a missing flag is not a success.
+		out := Message{"type": "ack", "wire_id": wireID, "success": false}
 		for _, k := range []string{"success", "order_id", "sequence", "error", "error_code", "correlation_id"} {
 			if v, ok := data[k]; ok {
 				out[k] = v
 			}
-		}
-		if _, has := out["success"]; !has {
-			out["success"] = true
 		}
 		return out
 	}

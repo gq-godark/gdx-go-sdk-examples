@@ -39,14 +39,12 @@ func AccountToBytes(s string) ([]byte, error) {
 	for leadingZeroes < len(s) && s[leadingZeroes] == '1' {
 		leadingZeroes++
 	}
-	if leadingZeroes+len(raw) > AccountLen {
+	// Each leading '1' is one zero byte; the decoded length must be exactly 32.
+	if leadingZeroes+len(raw) != AccountLen {
 		return nil, ErrInvalidAccountLen
 	}
 	out := make([]byte, AccountLen)
 	copy(out[AccountLen-len(raw):], raw)
-	if leadingZeroes > AccountLen-len(raw) {
-		return nil, ErrInvalidAccountLen
-	}
 	return out, nil
 }
 

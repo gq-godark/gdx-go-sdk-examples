@@ -151,7 +151,6 @@ type BatchModifyAck struct {
 
 // TpslAck is the RPC reply for amend / cancel TP-SL (live feed remains TpslUpdate).
 type TpslAck struct {
-	CorrelationID uint64
 	ParentOrderID string
 	TakeProfit    string
 	StopLoss      string
@@ -179,7 +178,7 @@ type OrderUpdate struct {
 	Msg           string
 	ReduceOnly    bool
 	PostOnly      bool
-	CorrelationID uint64
+	CorrelationID string
 	Timestamp     uint64
 	// Leverage is the client-selected leverage at order-placement time (1 = 1x).
 	Leverage int32
@@ -197,19 +196,20 @@ type OrderUpdate struct {
 	TriggeredOrderID string
 }
 
-// PositionUpdate is a push frame describing a single position delta (fill,
-// open, close, funding settlement).
-type PositionUpdate struct {
+// TpslUpdate is a TP/SL lifecycle push (tpsl_update) on the orders channel.
+// Status is PENDING, ACTIVE, TRIGGERED or CANCELLED. FiredLeg names the leg
+// (TAKE_PROFIT or STOP_LOSS) that caused a TRIGGERED close. Kind is ORDER
+// (parent fill quantity) or POSITION (live size). Unknown wire values are empty.
+type TpslUpdate struct {
+	ParentOrderID string
 	Account       string
 	SymbolID      int64
-	Side          Side
-	UpdateType    PositionUpdateType
-	Size          string
-	EntryPrice    string
-	PreviousSize  string
-	FillPrice     string
-	FillQty       string
-	CorrelationID uint64
+	PositionSide  Side
+	TakeProfit    string
+	StopLoss      string
+	Status        string
+	FiredLeg      string
+	Kind          string
 	Timestamp     uint64
 }
 
@@ -234,7 +234,7 @@ type AccountSummaryUpdate struct {
 	OwnerAccount    string
 	ServerTimestamp uint64
 	Summary         *AccountSummary
-	CorrelationID   uint64
+	CorrelationID   string
 	AsOfTx          uint64
 }
 
@@ -254,7 +254,7 @@ type OrderRow struct {
 	TimeInForce       TimeInForce
 	Leverage          int32
 	Timestamp         uint64
-	CorrelationID     uint64
+	CorrelationID     string
 	ExpiryTime        *uint64
 	ReduceOnly        bool
 	PostOnly          bool
@@ -284,6 +284,11 @@ type OpenOrderRow struct {
 	Price        string
 	Quantity     string
 	RemainingQty string
+	FilledQty    string
+	// Side, Status and OrderType are empty when the wire value is unknown.
+	Side      Side
+	Status    OrderStatus
+	OrderType OrderType
 }
 
 // OpenOrdersSnapshot is the authoritative view of all open orders for the
@@ -291,7 +296,7 @@ type OpenOrderRow struct {
 type OpenOrdersSnapshot struct {
 	Rows            []OpenOrderRow
 	ServerTimestamp uint64
-	CorrelationID   uint64
+	CorrelationID   string
 }
 
 // PositionRow is one row within a PositionsSnapshot.
@@ -314,8 +319,9 @@ type PositionsSnapshot struct {
 	Rows            []PositionRow
 	ServerTimestamp uint64
 	Source          PositionsSnapshotSource
-	// CorrelationID echoes the SubscribePositions request id where present.
-	CorrelationID uint64
+	// CorrelationID echoes the SubscribePositions request id where present
+	// (32 lowercase hex digits of the u128; empty when absent).
+	CorrelationID string
 }
 
 // SystemHealthUpdate is a unified component health report.
