@@ -265,24 +265,24 @@ func HeaderSymbolFor(requestType string, symbolID *uint64) (*uint64, error) {
 }
 
 var responseMessageTypeToProto = map[string]int32{
-	"order_update":          1,
-	"system_health":         2,
-	"ack":                   3,
-	"open_orders_snapshot":  4,
-	"positions_snapshot":    5,
-	"balance_and_position":  6,
-	"account_margin_update": 7,
-	"account_update":        7, // devnet alias
-	"mass_quote_ack":        8,
-	"batch_cancel_ack":      9,
-	"batch_modify_ack":      10,
-	"tpsl_update":           11,
-	"leverage_settings":     12,
-	"cancel_all_ack":        13,
-	"close_all_ack":         14,
-	"reverse_ack":           15,
-	"tpsl_ack":              16,
-	"get_order":             17,
+	"order_update":           1,
+	"system_health":          2,
+	"ack":                    3,
+	"open_orders_snapshot":   4,
+	"positions_snapshot":     5,
+	"balance_and_position":   6,
+	"account_summary_update": 7,
+	"account_update":         7, // core's wire name
+	"mass_quote_ack":         8,
+	"batch_cancel_ack":       9,
+	"batch_modify_ack":       10,
+	"tpsl_update":            11,
+	"leverage_settings":      12,
+	"cancel_all_ack":         13,
+	"close_all_ack":          14,
+	"reverse_ack":            15,
+	"tpsl_ack":               16,
+	"get_order":              17,
 }
 
 // SideFromProto / OrderTypeFromProto / ... are exported because the proto

@@ -51,8 +51,7 @@ Optional:
   Localnet: `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`. WebSocket login
   still returns the account; this value is only a fallback there.
 - `GDX_HPKE_STATIC_PUBLIC_KEY` — sequencer HPKE pin. Required on localnet;
-  testnet and devnet pins are baked in. Aliases: `GDX_HPKE_STATIC_PUBKEY`,
-  `GODARK_HPKE_STATIC_PUBLIC_KEY`, `VITE_GDX_HPKE_STATIC_PUBKEY`.
+  testnet and devnet pins are baked in. Also read: `GODARK_HPKE_STATIC_PUBLIC_KEY`.
 
 The OS environment always wins over `.env`.
 
