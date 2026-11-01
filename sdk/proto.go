@@ -503,6 +503,48 @@ func orderResultFromAckPlaintext(plaintext []byte) error {
 	return MakeOrderErrorFromJSON(ack.RejectText, "")
 }
 
+func openOrderRowFromProto(r *sequencerpb.OpenOrderRow) OpenOrderRow {
+	side, _ := sideEnumFromProto(int32(r.GetSide()))
+	status, _ := orderStatusEnumFromProto(int32(r.GetOrderStatus()))
+	orderType, _ := orderTypeEnumFromProto(int32(r.GetOrderType()))
+	tif, _ := timeInForceEnumFromProto(int32(r.GetTimeInForce()))
+	out := OpenOrderRow{
+		OrderID:       fmt.Sprintf("%d", r.GetOrderId()),
+		SymbolID:      int64(r.GetSymbolId()),
+		Leverage:      int32(r.GetLeverage()),
+		Price:         r.GetPrice(),
+		Quantity:      r.GetQuantity(),
+		RemainingQty:  r.GetRemainingQty(),
+		FilledQty:     r.GetFilledQty(),
+		Side:          side,
+		Status:        status,
+		OrderType:     orderType,
+		TimeInForce:   tif,
+		Timestamp:     r.GetTimestamp(),
+		CorrelationID: correlationIDHex(r.GetCorrelationId()),
+		ReduceOnly:    r.GetReduceOnly(),
+		PostOnly:      r.GetPostOnly(),
+		TakeProfit:    r.GetTakeProfit(),
+		StopLoss:      r.GetStopLoss(),
+		TriggerPrice:  r.GetTriggerPrice(),
+	}
+	if r.ExpiryTime != nil {
+		v := r.GetExpiryTime()
+		out.ExpiryTime = &v
+	}
+	if r.TpslStatus != nil {
+		out.TpslStatus = tpslStatusName(r.GetTpslStatus())
+	}
+	if r.CloseReason != nil {
+		out.CloseReason = closeReasonName(r.GetCloseReason())
+	}
+	if r.PegOffsetBps != nil {
+		v := r.GetPegOffsetBps()
+		out.PegOffsetBps = &v
+	}
+	return out
+}
+
 func orderRowFromProto(row *sequencerpb.OrderRow) *OrderRow {
 	out := &OrderRow{
 		OrderID:       fmt.Sprintf("%d", row.GetOrderId()),
@@ -838,14 +880,9 @@ func BuildResponseHeaderAADWithConn(userUUID []byte, messageType string, bodyLen
 	return proto.Marshal(hdr)
 }
 
-// normalizeExpectedSnapshotVariant maps a cleartext message_type to the decode
-// key. Core names type 7 "account_update" on the wire.
+// normalizeExpectedSnapshotVariant maps a cleartext message_type to the decode key.
 func normalizeExpectedSnapshotVariant(messageType string) string {
-	mt := strings.ReplaceAll(messageType, "-", "_")
-	if mt == "account_update" {
-		return "account_summary_update"
-	}
-	return mt
+	return strings.ReplaceAll(messageType, "-", "_")
 }
 
 // resolveRestPayload names a reply body by its cleartext message_type; the
@@ -1026,21 +1063,7 @@ func unmarshalOpenOrdersSnapshot(payload []byte) (*OpenOrdersSnapshot, error) {
 		if r == nil {
 			continue
 		}
-		side, _ := sideEnumFromProto(int32(r.Side))
-		status, _ := orderStatusEnumFromProto(int32(r.OrderStatus))
-		orderType, _ := orderTypeEnumFromProto(int32(r.OrderType))
-		rows = append(rows, OpenOrderRow{
-			OrderID:      fmt.Sprintf("%d", r.OrderId),
-			SymbolID:     int64(r.SymbolId),
-			Leverage:     int32(r.Leverage),
-			Price:        r.Price,
-			Quantity:     r.Quantity,
-			RemainingQty: r.RemainingQty,
-			FilledQty:    r.FilledQty,
-			Side:         side,
-			Status:       status,
-			OrderType:    orderType,
-		})
+		rows = append(rows, openOrderRowFromProto(r))
 	}
 	return &OpenOrdersSnapshot{
 		Rows:            rows,
@@ -1187,13 +1210,13 @@ func decodeNodeResponseVariant(data []byte, variant string, payload []byte) (*No
 			Kind:      "positions_snapshot",
 			Positions: ParsePositionsSnapshot(&s),
 		}, nil
-	case "account_summary_update":
+	case "account_update":
 		var s sequencerpb.AccountSummaryUpdate
 		if err := proto.Unmarshal(payload, &s); err != nil {
 			return nil, err
 		}
 		return &NodeResponseVariant{
-			Kind:           "account_summary_update",
+			Kind:           "account_update",
 			AccountSummary: ParseAccountSummaryUpdate(&s),
 		}, nil
 	case "mass_quote_ack":
@@ -1633,7 +1656,7 @@ func ParseSequencerToEdgeMessage(data []byte, messageType string) (SequencerPush
 			return nil, err
 		}
 		return ParseLeverageSettings(&ls), nil
-	case "account_summary_update":
+	case "account_update":
 		var margin sequencerpb.AccountSummaryUpdate
 		if err := proto.Unmarshal(data, &margin); err != nil {
 			return nil, err

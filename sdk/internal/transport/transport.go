@@ -1276,26 +1276,6 @@ func normalizeInboundMessage(msg Message) Message {
 		if data == nil {
 			return Message{"type": "error", "message": "invalid order response", "wire_id": wireID}
 		}
-		// If the server responded with an encrypted ack, surface it as an
-		// encrypted_push frame the client will decrypt.
-		if mt, _ := data["message_type"].(string); mt != "" {
-			ciphertext := stringFromAny(data["ciphertext"])
-			if ciphertext == "" {
-				ciphertext = stringFromAny(data["encrypted_body"])
-			}
-			if ciphertext != "" {
-				return Message{
-					"type":           "encrypted_push",
-					"message_type":   mt,
-					"encrypted_body": ciphertext,
-					"nonce":          data["nonce"],
-					"fencing_epoch":  data["fencing_epoch"],
-					"correlation_id": data["correlation_id"],
-					"session_seq":    data["session_seq"],
-					"wire_id":        wireID,
-				}
-			}
-		}
 		// A cleartext reply only ever refuses a command; a missing flag is not a success.
 		out := Message{"type": "ack", "wire_id": wireID, "success": false}
 		for _, k := range []string{"success", "order_id", "sequence", "error", "error_code", "correlation_id"} {
@@ -1309,25 +1289,6 @@ func normalizeInboundMessage(msg Message) Message {
 	if data != nil {
 		if ev, _ := data["event"].(string); ev == "session_invalidated" {
 			return Message{"type": "session_invalidated"}
-		}
-
-		mt, _ := data["message_type"].(string)
-		if mt != "" {
-			ciphertext := stringFromAny(data["ciphertext"])
-			if ciphertext == "" {
-				ciphertext = stringFromAny(data["encrypted_body"])
-			}
-			if ciphertext != "" {
-				return Message{
-					"type":           "encrypted_push",
-					"message_type":   mt,
-					"encrypted_body": ciphertext,
-					"nonce":          data["nonce"],
-					"fencing_epoch":  data["fencing_epoch"],
-					"correlation_id": data["correlation_id"],
-					"session_seq":    data["session_seq"],
-				}
-			}
 		}
 	}
 

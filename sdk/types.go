@@ -285,10 +285,22 @@ type OpenOrderRow struct {
 	Quantity     string
 	RemainingQty string
 	FilledQty    string
-	// Side, Status and OrderType are empty when the wire value is unknown.
-	Side      Side
-	Status    OrderStatus
-	OrderType OrderType
+	// Side, Status, OrderType and TimeInForce are empty when the wire value is unknown.
+	Side          Side
+	Status        OrderStatus
+	OrderType     OrderType
+	TimeInForce   TimeInForce
+	Timestamp     uint64
+	CorrelationID string
+	ExpiryTime    *uint64
+	ReduceOnly    bool
+	PostOnly      bool
+	TakeProfit    string
+	StopLoss      string
+	TpslStatus    string
+	CloseReason   string
+	PegOffsetBps  *int32
+	TriggerPrice  string
 }
 
 // OpenOrdersSnapshot is the authoritative view of all open orders for the

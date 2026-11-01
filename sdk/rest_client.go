@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -519,8 +520,8 @@ func (c *GodarkRestClient) GetAccount(ctx context.Context) (*AccountSummaryUpdat
 	if err != nil {
 		return nil, err
 	}
-	if variant.Kind != "account_summary_update" || variant.AccountSummary == nil {
-		return nil, newOrderError(fmt.Sprintf("expected account_summary_update, got %s", variant.Kind), "")
+	if variant.Kind != "account_update" || variant.AccountSummary == nil {
+		return nil, newOrderError(fmt.Sprintf("expected account_update, got %s", variant.Kind), "")
 	}
 	return variant.AccountSummary, nil
 }
@@ -1015,13 +1016,14 @@ func inferEnvironmentFromRestURL(base string) Environment {
 	if host == "127.0.0.1" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return EnvironmentLocalnet
 	}
-	if strings.Contains(host, "devnet") {
-		return EnvironmentDevnet
-	}
-	if strings.Contains(host, "godark-dex.com") {
+	if host == "godark-dex.com" || strings.HasSuffix(host, ".godark-dex.com") {
+		if slices.Contains(strings.Split(host, "."), "devnet") {
+			return EnvironmentDevnet
+		}
 		return EnvironmentTestnet
 	}
-	return EnvironmentTestnet
+	// Unknown host: no baked pin. The caller must supply the HPKE key.
+	return EnvironmentLocalnet
 }
 
 func resolveRestBaseURL(explicit string) string {
