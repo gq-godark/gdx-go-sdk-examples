@@ -838,8 +838,14 @@ func BuildResponseHeaderAADWithConn(userUUID []byte, messageType string, bodyLen
 	return proto.Marshal(hdr)
 }
 
+// normalizeExpectedSnapshotVariant maps a cleartext message_type to the decode
+// key. Core names type 7 "account_update" on the wire.
 func normalizeExpectedSnapshotVariant(messageType string) string {
-	return strings.ReplaceAll(messageType, "-", "_")
+	mt := strings.ReplaceAll(messageType, "-", "_")
+	if mt == "account_update" {
+		return "account_summary_update"
+	}
+	return mt
 }
 
 // resolveRestPayload names a reply body by its cleartext message_type; the
