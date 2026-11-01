@@ -206,7 +206,7 @@ for upd := range client.OrderUpdates() {
     fmt.Printf("status=%s price=%s filled=%s\n", upd.Status, upd.Price, upd.FilledQty)
 }
 
-client.OnPositionUpdate(func(p *godark.PositionUpdate) { ... })
+client.OnPositionsSnapshot(func(s *godark.PositionsSnapshot) { ... })
 client.OnPositionsSnapshot(func(s *godark.PositionsSnapshot) { ... })
 client.OnSystemHealth(func(h *godark.SystemHealthUpdate) { ... })
 client.OnBalanceUpdate(func(b *godark.BalanceUpdate) { ... })

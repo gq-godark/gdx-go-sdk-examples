@@ -15,7 +15,7 @@ For the recipient-facing API tutorial, see `bundle/SDK_REFERENCE.md`
 | `sdk/client.go`                       | `GodarkClient`, `ClientConfig`, `TransportConfig` |
 | `sdk/rest_client.go`                  | `GodarkRestClient`, `RestClientConfig` (one-shot HPKE REST; a client order id is sealed in the place, as on WebSocket) |
 | `sdk/market_data.go`                  | `MarketDataClient`, `MarketDataConfig`, `MarketDataMessage` |
-| `sdk/types.go`                        | `OrderAck`, `OrderUpdate`, `PositionUpdate`, etc. |
+| `sdk/types.go`                        | `OrderAck`, `OrderUpdate`, `PositionsSnapshot`, etc. |
 | `sdk/enums.go`                        | `Side`, `OrderType`, `OrderStatus`, `TimeInForce`, etc. |
 | `sdk/errors.go`                       | `AuthenticationError`, `SessionError`, `OrderError`, `ConnectionError`, `EncryptionError`, `TimeoutError`, `OrderNotFoundError`, `UnknownOutcomeError`, `PlaceMayRetry` |
 | `sdk/order_recovery.go`               | Client order id rule, place-outcome classifier (HTTP 408 / 5xx, transport, timeout), Get Order recovery, cancel-by-client-id refusal |
