@@ -1219,6 +1219,9 @@ func normalizeInboundMessage(msg Message) Message {
 			return Message{"event": "error", "message": errText, "channel": ch}
 		}
 		if data != nil {
+			if typ, _ := data["type"].(string); typ != "" {
+				return Message(data)
+			}
 			if ch, hasCh := data["channel"]; hasCh {
 				return Message{"event": op, "channel": ch}
 			}
