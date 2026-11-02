@@ -198,21 +198,6 @@ const (
 	PlaceOrderConfirmationBook PlaceOrderConfirmation = "book"
 )
 
-// inflightAckType maps encrypted command request_type values to the ack
-// message_type each command must resolve on. Batched / multi-item commands
-// get their own ack type so an async generic "ack" pushed mid-flight does
-// not resolve them early.
-var inflightAckType = map[string]string{
-	"mass_quote":   "mass_quote_ack",
-	"batch_cancel": "batch_cancel_ack",
-	"batch_modify": "batch_modify_ack",
-	"amend_tpsl":   "tpsl_ack",
-	"cancel_tpsl":  "tpsl_ack",
-	"cancel_all":   "cancel_all_ack",
-	"close_all":    "close_all_ack",
-	"reverse":      "reverse_ack",
-}
-
 type placeOutcomeResult struct {
 	update *OrderUpdate
 	err    error
@@ -253,7 +238,6 @@ type GodarkClient struct {
 	hpkeStaticKey  string
 	accountID      string
 	loginSessionID string
-	tokenExpiresAt string
 	connected      bool
 	// sessionSeqs keeps the last maxSessionSeqs encrypted-push session_seq
 	// values for live diagnostics.
@@ -484,9 +468,8 @@ func (c *GodarkClient) Account() string {
 	return c.account
 }
 
-// AccountID, LoginSessionID, and TokenExpiresAt expose optional
-// auth-response fields the edge may have populated. Disconnect does not
-// cancel resting orders.
+// AccountID and LoginSessionID expose the login reply's account_id and
+// session_id. Disconnect does not cancel resting orders.
 func (c *GodarkClient) AccountID() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -496,11 +479,6 @@ func (c *GodarkClient) LoginSessionID() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.loginSessionID
-}
-func (c *GodarkClient) TokenExpiresAt() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.tokenExpiresAt
 }
 
 // IsConnected reports whether the client completed Connect successfully.
@@ -548,7 +526,7 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 		account = c.fallbackAccount
 	}
 	if _, err := identity.AccountToBytes(account); err != nil {
-		_ = c.disconnectInternal()
+		c.closeSession()
 		return newAuthenticationError(
 			"authentication succeeded but account is missing or invalid; " +
 				"set ClientConfig.Account or GODARK_ACCOUNT / GDX_ACCOUNT for a legacy local edge",
@@ -559,19 +537,18 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 	c.account = account
 	c.accountID = stringValue(auth["account_id"])
 	c.loginSessionID = stringValue(auth["session_id"])
-	c.tokenExpiresAt = stringValue(auth["token_expires_at"])
 	c.mu.Unlock()
 
 	connID := coerceUint64(auth["conn_id"])
 	if connID == 0 {
-		_ = c.disconnectInternal()
+		c.closeSession()
 		return newAuthenticationError("auth response did not include a non-zero conn_id (required for HPKE)")
 	}
 	c.mu.Lock()
 	c.connID = connID
 	c.mu.Unlock()
 	if err := c.setupHpkeSession(ctx); err != nil {
-		_ = c.disconnectInternal()
+		c.closeSession()
 		return err
 	}
 
@@ -647,7 +624,7 @@ func (c *GodarkClient) loginWithRateLimit(ctx context.Context) (transport.Messag
 	for loginTry := 0; ; loginTry++ {
 		auth, err := c.authenticateOnce(ctx)
 		if err != nil {
-			_ = c.disconnectInternal()
+			c.closeSession()
 			return nil, newAuthenticationError(err.Error())
 		}
 		if success, _ := auth["success"].(bool); success {
@@ -657,12 +634,12 @@ func (c *GodarkClient) loginWithRateLimit(ctx context.Context) (transport.Messag
 		if limited && loginTry < maxLoginRateRetries {
 			sleepFor(reconnectDelay(loginTry, retryAfter))
 			if ctx.Err() != nil {
-				_ = c.disconnectInternal()
+				c.closeSession()
 				return nil, newAuthenticationError(ctx.Err().Error())
 			}
 			continue
 		}
-		_ = c.disconnectInternal()
+		c.closeSession()
 		msg, _ := auth["error"].(string)
 		if msg == "" {
 			msg = "authentication failed"
@@ -709,11 +686,19 @@ func authRetryAfter(auth transport.Message) (time.Duration, bool) {
 func (c *GodarkClient) disconnectInternal() error {
 	c.mu.Lock()
 	c.intentionalClose = true
+	c.mu.Unlock()
+	c.closeSession()
+	return nil
+}
+
+// closeSession closes the socket and drops the HPKE session. Unlike
+// Disconnect it leaves auto-reconnect armed, so a failed attempt is retried.
+func (c *GodarkClient) closeSession() {
+	c.mu.Lock()
 	c.connected = false
 	c.mu.Unlock()
 	c.transport.Disconnect()
 	c.session.Reset()
-	return nil
 }
 
 // -----------------------------------------------------------------------
@@ -1445,6 +1430,7 @@ func (c *GodarkClient) handleStale(reason string) {
 
 func (c *GodarkClient) handleDisconnect() {
 	c.mu.Lock()
+	wasConnected := c.connected
 	c.connected = false
 	c.mu.Unlock()
 	c.rejectPlaceOutcomeWaiters(newConnectionError(
@@ -1456,7 +1442,11 @@ func (c *GodarkClient) handleDisconnect() {
 	for _, cb := range cbs {
 		safeCallNoArg(cb)
 	}
-	c.maybeStartReconnect()
+	// Only a live session that dropped is re-established; a failed Connect
+	// or a failed reconnect attempt is handled by its caller.
+	if wasConnected {
+		c.maybeStartReconnect()
+	}
 }
 
 func (c *GodarkClient) maybeStartReconnect() {
@@ -1510,11 +1500,14 @@ func (c *GodarkClient) reconnectLoop() {
 			if errors.As(err, &rl) && rl.RetryAfter > nextMin {
 				nextMin = rl.RetryAfter
 			}
+			c.emitError(err)
 			continue
 		}
 
 		replayCtx, replayCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_ = c.resubscribeChannels(replayCtx)
+		if err := c.resubscribeChannels(replayCtx); err != nil {
+			c.emitError(wrapConnectionError(fmt.Errorf("resubscribe after reconnect: %w", err)))
+		}
 		replayCancel()
 
 		c.fireReconnectCallbacks()
@@ -1727,6 +1720,9 @@ func (c *GodarkClient) decryptCommandPlaintext(msg transport.Message, defaultMes
 	switch mt {
 	case "error":
 		return nil, errorFrameErr(msg)
+	case "ack":
+		_, err := c.parseOrderResponse(msg)
+		return nil, err
 	case "encrypted_push":
 		// handled below
 	default:
@@ -2285,6 +2281,8 @@ func (c *GodarkClient) messageConnID(msg transport.Message) uint64 {
 }
 
 func (c *GodarkClient) resolveSymbol(symbol string) (int64, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	id, ok := c.symbolMap[symbol]
 	if !ok {
 		known := make([]string, 0, len(c.symbolMap))
@@ -2535,22 +2533,6 @@ func coerceNumericErrorCode(v any) *int32 {
 	return nil
 }
 
-func coerceUint32(v any) uint32 {
-	switch x := v.(type) {
-	case float64:
-		return uint32(x)
-	case int:
-		return uint32(x)
-	case int64:
-		return uint32(x)
-	case uint32:
-		return x
-	case uint64:
-		return uint32(x)
-	}
-	return 0
-}
-
 func coerceUint64(v any) uint64 {
 	switch x := v.(type) {
 	case float64:
@@ -2573,29 +2555,6 @@ func coerceUint64(v any) uint64 {
 			return 0
 		}
 		return n
-	}
-	return 0
-}
-
-// coerceFloat64 best-effort-parses a JSON number / nullable number into
-// a Go float64. nil and unparseable values become 0.
-func coerceFloat64(v any) float64 {
-	switch x := v.(type) {
-	case float64:
-		return x
-	case int:
-		return float64(x)
-	case int64:
-		return float64(x)
-	case string:
-		if x == "" {
-			return 0
-		}
-		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		if err != nil {
-			return 0
-		}
-		return f
 	}
 	return 0
 }

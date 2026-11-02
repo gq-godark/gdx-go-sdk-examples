@@ -9,7 +9,7 @@
 //  5. Place, modify, and cancel orders. Prices and sizes are decimal strings.
 //     SlippageBps is only for MARKET and STOP_MARKET. PEG is incompatible
 //     with post-only. ClientOrderID is sealed inside the encrypted place.
-//     The sequencer owns the live mapping. There is no _register_coid.
+//     The sequencer owns the live mapping.
 //     Prices are rounded to the instrument tick_size.
 //  6. Drain queued updates between actions. Disconnect does not cancel
 //     resting orders, so the example cancels its own orders.

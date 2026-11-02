@@ -36,6 +36,7 @@ var orderErrorReasons = map[string]string{
 	"REVERSE_NO_POSITION":                 "no position to reverse",
 	"REDUCE_ONLY_MODE":                    "only position-reducing orders are allowed",
 	"PRICE_BEYOND_BANKRUPTCY":             "order price is past the position bankruptcy price",
+	"CLIENT_ID_LIMIT_EXCEEDED":            "too many client order ids are still reserved",
 	"REFERRAL_INELIGIBLE":                 "this account cannot use a referral code",
 	"REFERRAL_ALREADY_LINKED":             "this account already has a referrer",
 	"REFERRAL_AFTER_FIRST_FILL":           "a referral code can only be used before your first trade",

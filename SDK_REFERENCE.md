@@ -52,9 +52,8 @@ above is enumerated in `bundle/SDK_REFERENCE.md`.
   - **Crypto**: after login the client runs HPKE setup. Pin the sequencer
     static key via `ClientConfig.HpkeStaticPublicKeyHex` or
     `GDX_HPKE_STATIC_PUBLIC_KEY`. Order bodies use bound AES-GCM
-    (`SHA256(OrderHeader) || plaintext`). The legacy ECDH `session.setup`
-    handshake is retired. REST trading is one-shot HPKE and does not keep a
-    session.
+    (`SHA256(OrderHeader) || plaintext`). REST trading is one-shot HPKE and
+    does not keep a session.
 
 ## Examples mapping
 
@@ -82,7 +81,7 @@ See `bundle/SDK_REFERENCE.md` for recipient-facing trading-command examples.
 On a live `OrderUpdate` (`sdk/types.go`), `Price` is the submitted limit, an exact decimal string. `AvgFillPrice` is the cumulative execution VWAP, also an exact decimal string. `AvgFillPrice`, `TradingFee`, and `RealizedPnl` are empty strings when the proto field is absent. `AvgFillPrice` is empty before any fill and is not the submitted limit in `Price`; do not substitute `Price` when it is empty. A negative `TradingFee` is a maker rebate; keep the signed decimal as received. `RealizedPnl` is set on closing or terminal fills and stays empty when the fill did not realize PnL.
 
 Current `gdx-core` encrypted wire identity is the authenticated 32-byte Solana
-account. The vendored SDK derives it from `auth_result.account` / JWT `sub` and
+account. The vendored SDK derives it from the login reply `account` and
 exposes it through `Client.Account()`; UUID accessors are legacy metadata only.
 
 ## Reproducibility

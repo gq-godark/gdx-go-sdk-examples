@@ -4,7 +4,7 @@
 // is sealed inside the encrypted place. The sequencer owns the live mapping.
 //
 // The limit is a post-only buy at least 500 below the live mark, rounded to
-// the instrument tick_size from GET /api/v1/instruments, size 0.001.
+// the instrument tick_size from GET /api/v1/instruments, size 0.01.
 // GODARK_EDGE_URL / GDX_EDGE_URL (or the REST URL aliases) select the host.
 // There is no hardcoded mark and no fallback to the public testnet host when
 // an edge URL is set. Each protected request is Ed25519-signed.

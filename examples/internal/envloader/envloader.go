@@ -187,7 +187,7 @@ func ResolveMark(snapshotMark float64, oi []map[string]any) (float64, error) {
 	}
 	mark, ok := markFromOpenInterest(oi)
 	if !ok {
-		return 0, errors.New("no live mark: set no price default; open interest and position snapshot had no BTC mark")
+		return 0, errors.New("no live mark: open interest and position snapshot had no BTC mark")
 	}
 	return mark, nil
 }

@@ -7,7 +7,7 @@
 //     shape the client uses internally.
 //   - Authentication (login op -> auth_result frame).
 //   - HPKE setup relay (binary HpkeSetup -> HpkeSetupReply).
-//   - Command serialization (one in flight at a time) with timeout.
+//   - Command sends in nonce order; replies matched by correlation id.
 //   - Subscribe / unsubscribe ack collation.
 //   - Heartbeat + staleness detection.
 //   - Push frame dispatch to handler callbacks set by client.go.
@@ -890,7 +890,7 @@ func (t *Transport) dispatchBinary(raw []byte) {
 	}
 }
 
-// deliverHpkeSetupReply completes the SendHpkeSetup waiter (binary or JSON reply).
+// deliverHpkeSetupReply completes the SendHpkeSetup waiter.
 func (t *Transport) deliverHpkeSetupReply(msg Message) {
 	t.sessionMu.Lock()
 	ch := t.pendingSession
@@ -913,8 +913,11 @@ func (t *Transport) dispatch(msg Message) {
 	case "pong":
 		return
 	case "auth_result":
-		if t.handler.OnAuthResult != nil {
-			t.handler.OnAuthResult(msg)
+		t.mu.Lock()
+		onAuth := t.handler.OnAuthResult
+		t.mu.Unlock()
+		if onAuth != nil {
+			onAuth(msg)
 		}
 		return
 	case "hpke_setup_reply":
@@ -1185,8 +1188,7 @@ func normalizeInboundMessage(msg Message) Message {
 				"success": true,
 			}
 			for _, k := range []string{
-				"account", "account_id", "session_id",
-				"token_expires_at", "conn_id",
+				"account", "account_id", "session_id", "conn_id",
 			} {
 				if v, ok := data[k]; ok {
 					out[k] = v
@@ -1196,23 +1198,13 @@ func normalizeInboundMessage(msg Message) Message {
 		}
 		return Message{"type": "auth_result", "success": false, "error": "invalid auth response"}
 
-	case op == "hpke.setup" || op == "hpke_setup":
-		if code != 0 {
-			errText := message
-			if errText == "" {
-				errText = "HPKE setup failed"
-			}
-			return Message{"type": "error", "message": errText}
+	case (op == "hpke.setup" || op == "hpke_setup") && code != 0:
+		// A failed setup is a JSON reply; a successful one is a binary frame.
+		errText := message
+		if errText == "" {
+			errText = "HPKE setup failed"
 		}
-		if data == nil {
-			return Message{"type": "error", "message": "invalid HPKE setup response"}
-		}
-		return Message{
-			"type":        "hpke_setup_reply",
-			"conn_id":     data["conn_id"],
-			"message":     data["message"],
-			"established": data["established"],
-		}
+		return Message{"type": "error", "message": errText}
 
 	case op == "subscribe" || op == "unsubscribe":
 		if code != 0 {

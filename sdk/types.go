@@ -10,10 +10,8 @@ type LeverageSetting struct {
 	Leverage int32
 }
 
-// LeverageSettings is the per-user leverage snapshot returned by
-// GodarkRestClient.GetLeverage via `GET /api/v1/leverage` and pushed over
-// the encrypted WS as `leverage_settings`. REST responses leave Account
-// empty and ServerTimestamp at zero.
+// LeverageSettings is the per-user leverage snapshot pushed over the
+// encrypted WS as `leverage_settings`.
 type LeverageSettings struct {
 	Account         string
 	Settings        []LeverageSetting
@@ -154,8 +152,6 @@ type TpslAck struct {
 	ParentOrderID string
 	TakeProfit    string
 	StopLoss      string
-	Status        string
-	Kind          string
 	ErrorCode     *uint32
 	RejectText    string
 }
@@ -194,6 +190,12 @@ type OrderUpdate struct {
 	// TriggeredOrderID is the venue id of the spawned child when a stop
 	// parent becomes TRIGGERED. Empty when absent.
 	TriggeredOrderID string
+	// TakeProfit, StopLoss and TriggerPrice are decimal strings; empty when absent.
+	TakeProfit   string
+	StopLoss     string
+	TriggerPrice string
+	// PegOffsetBps is set for PEG orders.
+	PegOffsetBps *int32
 }
 
 // TpslUpdate is a TP/SL lifecycle push (tpsl_update) on the orders channel.
@@ -322,6 +324,9 @@ type PositionRow struct {
 	UnrealizedPnl      string
 	Notional           string
 	MarkPublishTimeSec uint64
+	// TakeProfit and StopLoss are the position's active TP/SL; empty when absent.
+	TakeProfit string
+	StopLoss   string
 }
 
 // PositionsSnapshot is the periodic / event-triggered authoritative view of
@@ -334,6 +339,9 @@ type PositionsSnapshot struct {
 	// CorrelationID echoes the SubscribePositions request id where present
 	// (32 lowercase hex digits of the u128; empty when absent).
 	CorrelationID string
+	// AsOfTx is the L2 transaction count when the snapshot was built; equal to
+	// AccountSummaryUpdate.AsOfTx means the same state.
+	AsOfTx uint64
 }
 
 // SystemHealthUpdate is a unified component health report.

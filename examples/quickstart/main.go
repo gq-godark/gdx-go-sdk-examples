@@ -9,7 +9,7 @@
 // Prices and sizes are decimal strings only (not float64). The limit is
 // formatted from the live mark (or GDX_LIVE_PRICE / GODARK_E2E_PRICE when
 // set) and rounded to the instrument tick_size from GET /api/v1/instruments.
-// Size is 0.001 (a multiple of the BTC lot size).
+// Size is 0.01 (a multiple of the BTC lot size).
 //
 // Reads credentials from `.env` (or the OS environment):
 //

@@ -40,7 +40,7 @@ func newAuthenticationError(msg string) *AuthenticationError {
 	return &AuthenticationError{baseError{Kind: "AuthenticationError", Message: msg}}
 }
 
-// SessionError is returned when ECDH session setup or rekey fails.
+// SessionError is returned when the HPKE session cannot be set up or is missing.
 type SessionError struct{ baseError }
 
 func newSessionError(msg string) *SessionError {

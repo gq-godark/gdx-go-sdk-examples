@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -165,11 +164,6 @@ func resolveRestCredentials(cfg RestClientConfig) (restCredentials, error) {
 		return restCredentials{apiKeyID: cfg.APIKeyID, privateKey: key}, nil
 	}
 	return restCredentials{}, nil
-}
-
-// IsSessionEstablished is always false: REST uses one-shot HPKE per request.
-func (c *GodarkRestClient) IsSessionEstablished() bool {
-	return false
 }
 
 // BaseURL returns the resolved REST origin.
@@ -417,6 +411,9 @@ func (c *GodarkRestClient) queryOrder(ctx context.Context, orderID uint64, clien
 	}
 	sealed, raw, err := c.sendEncryptedEnvelope(ctx, "get_order", nil, plaintext, corrID, restOrdersPath)
 	if err != nil {
+		return nil, classifyGetOrderErr(err)
+	}
+	if err := plainRestReject(raw); err != nil {
 		return nil, classifyGetOrderErr(err)
 	}
 	body, err := c.decryptRestPlaintext(raw, sealed)
@@ -779,28 +776,36 @@ func (c *GodarkRestClient) snapshotRPC(
 	if err != nil {
 		return nil, err
 	}
-	if !hasEncrypted(raw) {
-		return nil, newOrderError(fmt.Sprintf("expected encrypted snapshot reply for %s", requestType), "")
+	if err := plainRestReject(raw); err != nil {
+		return nil, err
 	}
 	return c.decryptRestNodeResponse(raw, sealed)
 }
 
 func (c *GodarkRestClient) parseAck(raw map[string]any, sealed *hpke.SealedSession) (*OrderAck, error) {
-	if hasEncrypted(raw) {
-		if sealed == nil {
-			return nil, newEncryptionError("encrypted REST ack requires one-shot HPKE session")
-		}
-		return c.decryptRestAck(raw, sealed)
+	if err := plainRestReject(raw); err != nil {
+		return nil, err
 	}
-	// Only a sealed ack confirms a command. A cleartext reply is a refusal.
+	if sealed == nil {
+		return nil, newEncryptionError("encrypted REST ack requires one-shot HPKE session")
+	}
+	return c.decryptRestAck(raw, sealed)
+}
+
+// plainRestReject is the error for a cleartext REST reply, or nil for a sealed
+// one. Only a sealed reply confirms a command; a cleartext reply is a refusal.
+func plainRestReject(raw map[string]any) error {
+	if hasEncrypted(raw) {
+		return nil
+	}
 	if v, _ := raw["success"].(bool); v && !ackHasErrorCode(raw["error_code"]) {
-		return nil, newOrderError("cleartext success ack refused: only a sealed ack confirms a command", "")
+		return newOrderError("cleartext success ack refused: only a sealed ack confirms a command", "")
 	}
 	reason, _ := raw["error"].(string)
 	if reason == "" {
 		reason = "order rejected"
 	}
-	return nil, MakeOrderErrorFromJSON(reason, stringValue(raw["error_code"]))
+	return MakeOrderErrorFromJSON(reason, stringValue(raw["error_code"]))
 }
 
 func (c *GodarkRestClient) decryptRestPlaintext(msg map[string]any, sealed *hpke.SealedSession) ([]byte, error) {
@@ -869,6 +874,9 @@ func (c *GodarkRestClient) decryptRestNodeResponse(msg map[string]any, sealed *h
 }
 
 func (c *GodarkRestClient) parseMassQuoteREST(raw map[string]any, sealed *hpke.SealedSession) (*MassQuoteAck, error) {
+	if err := plainRestReject(raw); err != nil {
+		return nil, err
+	}
 	pt, err := c.decryptRestPlaintext(raw, sealed)
 	if err != nil {
 		return nil, err
@@ -890,6 +898,9 @@ func (c *GodarkRestClient) parseMassQuoteREST(raw map[string]any, sealed *hpke.S
 }
 
 func (c *GodarkRestClient) parseBatchCancelREST(raw map[string]any, sealed *hpke.SealedSession) (*BatchCancelAck, error) {
+	if err := plainRestReject(raw); err != nil {
+		return nil, err
+	}
 	pt, err := c.decryptRestPlaintext(raw, sealed)
 	if err != nil {
 		return nil, err
@@ -911,6 +922,9 @@ func (c *GodarkRestClient) parseBatchCancelREST(raw map[string]any, sealed *hpke
 }
 
 func (c *GodarkRestClient) parseBatchModifyREST(raw map[string]any, sealed *hpke.SealedSession) (*BatchModifyAck, error) {
+	if err := plainRestReject(raw); err != nil {
+		return nil, err
+	}
 	pt, err := c.decryptRestPlaintext(raw, sealed)
 	if err != nil {
 		return nil, err
@@ -985,6 +999,8 @@ func (c *GodarkRestClient) accountBytes() []byte {
 }
 
 func (c *GodarkRestClient) resolveSymbol(symbol string) (int64, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	id, ok := c.symbolMap[symbol]
 	if !ok {
 		known := make([]string, 0, len(c.symbolMap))
@@ -1016,14 +1032,13 @@ func inferEnvironmentFromRestURL(base string) Environment {
 	if host == "127.0.0.1" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return EnvironmentLocalnet
 	}
-	if host == "godark-dex.com" || strings.HasSuffix(host, ".godark-dex.com") {
-		if slices.Contains(strings.Split(host, "."), "devnet") {
-			return EnvironmentDevnet
-		}
+	if strings.Contains(host, "devnet") {
+		return EnvironmentDevnet
+	}
+	if strings.Contains(host, "godark-dex.com") {
 		return EnvironmentTestnet
 	}
-	// Unknown host: no baked pin. The caller must supply the HPKE key.
-	return EnvironmentLocalnet
+	return EnvironmentTestnet
 }
 
 func resolveRestBaseURL(explicit string) string {

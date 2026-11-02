@@ -133,13 +133,6 @@ func accountBytesToString(raw []byte) string {
 	return account
 }
 
-func stringOr(p *string, fallback string) string {
-	if p == nil {
-		return fallback
-	}
-	return *p
-}
-
 // ---------------------------------------------------------------------------
 // Builders -- public Go inputs => serialized protobuf bytes
 // ---------------------------------------------------------------------------
@@ -885,15 +878,6 @@ func normalizeExpectedSnapshotVariant(messageType string) string {
 	return strings.ReplaceAll(messageType, "-", "_")
 }
 
-// resolveRestPayload names a reply body by its cleartext message_type; the
-// plaintext is the bare inner message.
-func resolveRestPayload(data []byte, expected string) (variant string, payload []byte) {
-	if expected != "" {
-		return expected, data
-	}
-	return "ack", data
-}
-
 func nodeAckFromProto(ack *sequencerpb.AckMessage) *NodeAck {
 	out := &NodeAck{
 		Sequence:      ack.Sequence,
@@ -942,12 +926,8 @@ type NodeAck struct {
 
 // ParseNodeResponseAck decodes a plain AckMessage reply body.
 func ParseNodeResponseAck(data []byte) (*NodeAck, bool, error) {
-	variant, payload := resolveRestPayload(data, "ack")
-	if variant != "ack" {
-		return nil, false, nil
-	}
 	var ack sequencerpb.AckMessage
-	if err := proto.Unmarshal(payload, &ack); err != nil {
+	if err := proto.Unmarshal(data, &ack); err != nil {
 		return nil, false, err
 	}
 	return nodeAckFromProto(&ack), true, nil
@@ -977,12 +957,8 @@ func uint64OrEmpty(v uint64) string {
 
 // ParseMassQuoteAck decodes a MassQuoteAck.
 func ParseMassQuoteAck(data []byte) (*MassQuoteAck, bool, error) {
-	variant, payload := resolveRestPayload(data, "mass_quote_ack")
-	if variant != "mass_quote_ack" {
-		return nil, false, nil
-	}
 	var a sequencerpb.MassQuoteAck
-	if err := proto.Unmarshal(payload, &a); err != nil {
+	if err := proto.Unmarshal(data, &a); err != nil {
 		return nil, false, err
 	}
 	results := make([]MassQuoteLegResult, 0, len(a.Results))
@@ -1014,12 +990,8 @@ func nonZeroCode(code *uint32) bool { return code != nil && *code != 0 }
 
 // ParseBatchCancelAck decodes a BatchCancelAck.
 func ParseBatchCancelAck(data []byte) (*BatchCancelAck, bool, error) {
-	variant, payload := resolveRestPayload(data, "batch_cancel_ack")
-	if variant != "batch_cancel_ack" {
-		return nil, false, nil
-	}
 	var a sequencerpb.BatchCancelAck
-	if err := proto.Unmarshal(payload, &a); err != nil {
+	if err := proto.Unmarshal(data, &a); err != nil {
 		return nil, false, err
 	}
 	results := make([]BatchCancelLegResult, 0, len(a.Results))
@@ -1151,19 +1123,6 @@ func ParseCleartextAccountUpdate(msg map[string]any) (*AccountSummaryUpdate, boo
 	}, true
 }
 
-// ParsePositionsSnapshotFromNodeResponse decodes positions snapshot REST plaintext.
-func ParsePositionsSnapshotFromNodeResponse(data []byte) (*PositionsSnapshot, error) {
-	variant, payload := resolveRestPayload(data, "positions_snapshot")
-	if variant != "positions_snapshot" {
-		return nil, fmt.Errorf("expected positions_snapshot, got %s", variant)
-	}
-	var s sequencerpb.PositionsSnapshot
-	if err := proto.Unmarshal(payload, &s); err != nil {
-		return nil, err
-	}
-	return ParsePositionsSnapshot(&s), nil
-}
-
 // NodeResponseVariant is the parsed union of synchronous NodeResponse replies.
 type NodeResponseVariant struct {
 	Kind           string
@@ -1179,31 +1138,30 @@ type NodeResponseVariant struct {
 
 // ParseNodeResponseVariant decodes REST snapshot/ack plaintext into a public variant.
 func ParseNodeResponseVariant(data []byte, messageType ...string) (*NodeResponseVariant, error) {
-	expected := ""
-	if len(messageType) > 0 {
-		expected = normalizeExpectedSnapshotVariant(messageType[0])
+	variant := "ack"
+	if len(messageType) > 0 && messageType[0] != "" {
+		variant = normalizeExpectedSnapshotVariant(messageType[0])
 	}
-	variant, payload := resolveRestPayload(data, expected)
-	return decodeNodeResponseVariant(data, variant, payload)
+	return decodeNodeResponseVariant(data, variant)
 }
 
-func decodeNodeResponseVariant(data []byte, variant string, payload []byte) (*NodeResponseVariant, error) {
+func decodeNodeResponseVariant(data []byte, variant string) (*NodeResponseVariant, error) {
 	switch variant {
 	case "ack":
 		var ack sequencerpb.AckMessage
-		if err := proto.Unmarshal(payload, &ack); err != nil {
+		if err := proto.Unmarshal(data, &ack); err != nil {
 			return nil, err
 		}
 		return &NodeResponseVariant{Kind: "ack", Ack: nodeAckFromProto(&ack)}, nil
 	case "open_orders_snapshot":
-		snap, err := unmarshalOpenOrdersSnapshot(payload)
+		snap, err := unmarshalOpenOrdersSnapshot(data)
 		if err != nil {
 			return nil, err
 		}
 		return &NodeResponseVariant{Kind: "open_orders_snapshot", OpenOrders: snap}, nil
 	case "positions_snapshot":
 		var s sequencerpb.PositionsSnapshot
-		if err := proto.Unmarshal(payload, &s); err != nil {
+		if err := proto.Unmarshal(data, &s); err != nil {
 			return nil, err
 		}
 		return &NodeResponseVariant{
@@ -1212,7 +1170,7 @@ func decodeNodeResponseVariant(data []byte, variant string, payload []byte) (*No
 		}, nil
 	case "account_update":
 		var s sequencerpb.AccountSummaryUpdate
-		if err := proto.Unmarshal(payload, &s); err != nil {
+		if err := proto.Unmarshal(data, &s); err != nil {
 			return nil, err
 		}
 		return &NodeResponseVariant{
@@ -1336,40 +1294,9 @@ func countAckFromReverse(ack *sequencerpb.ReverseAck) *CountAck {
 }
 
 // ParseCountAck decodes cancel_all_ack / close_all_ack / reverse_ack plaintext.
+// ok is false for any other expected variant.
 func ParseCountAck(data []byte, expected string) (*CountAck, bool, error) {
-	variant, payload := resolveRestPayload(data, expected)
-	if variant == "ack" {
-		var ack sequencerpb.AckMessage
-		if err := proto.Unmarshal(payload, &ack); err == nil {
-			na := nodeAckFromProto(&ack)
-			if !na.Success {
-				return nil, false, fmt.Errorf("expected %s, got ack failure", expected)
-			}
-			return nil, false, nil
-		}
-	}
-	ack, ok, err := decodeCountAckVariant(variant, payload)
-	if (err != nil || !ok) && expected != "" && variant != expected {
-		if retry, retryOk, retryErr := decodeCountAckVariant(expected, data); retryErr == nil && retryOk {
-			return retry, retryOk, nil
-		}
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	if !ok {
-		if expected != "" {
-			na, isAck, err := ParseNodeResponseAck(data)
-			if err != nil {
-				return nil, false, err
-			}
-			if isAck && !na.Success {
-				return nil, false, fmt.Errorf("expected %s, got ack failure", expected)
-			}
-		}
-		return nil, false, nil
-	}
-	return ack, ok, nil
+	return decodeCountAckVariant(expected, data)
 }
 
 func decodeCountAckVariant(variant string, payload []byte) (*CountAck, bool, error) {
@@ -1418,21 +1345,8 @@ func tpslAckFromProto(ack *sequencerpb.TpslAck) *TpslAck {
 
 // ParseTpslAck decodes a tpsl_ack plaintext body.
 func ParseTpslAck(data []byte) (*TpslAck, bool, error) {
-	variant, payload := resolveRestPayload(data, "tpsl_ack")
-	if variant != "tpsl_ack" {
-		if variant != "" {
-			na, isAck, err := ParseNodeResponseAck(data)
-			if err != nil {
-				return nil, false, err
-			}
-			if isAck && !na.Success {
-				return nil, false, fmt.Errorf("expected tpsl_ack, got ack failure")
-			}
-		}
-		return nil, false, nil
-	}
 	var ack sequencerpb.TpslAck
-	if err := proto.Unmarshal(payload, &ack); err != nil {
+	if err := proto.Unmarshal(data, &ack); err != nil {
 		return nil, false, err
 	}
 	return tpslAckFromProto(&ack), true, nil
@@ -1440,12 +1354,8 @@ func ParseTpslAck(data []byte) (*TpslAck, bool, error) {
 
 // ParseBatchModifyAck decodes a BatchModifyAck.
 func ParseBatchModifyAck(data []byte) (*BatchModifyAck, bool, error) {
-	variant, payload := resolveRestPayload(data, "batch_modify_ack")
-	if variant != "batch_modify_ack" {
-		return nil, false, nil
-	}
 	var a sequencerpb.BatchModifyAck
-	if err := proto.Unmarshal(payload, &a); err != nil {
+	if err := proto.Unmarshal(data, &a); err != nil {
 		return nil, false, err
 	}
 	results := make([]BatchModifyLegResult, 0, len(a.Results))
@@ -1526,6 +1436,13 @@ func ParseOrderUpdate(data []byte) (*OrderUpdate, error) {
 	if msg.TriggeredOrderId != nil {
 		out.TriggeredOrderID = strconv.FormatUint(*msg.TriggeredOrderId, 10)
 	}
+	out.TakeProfit = msg.GetTakeProfit()
+	out.StopLoss = msg.GetStopLoss()
+	out.TriggerPrice = msg.GetTriggerPrice()
+	if msg.PegOffsetBps != nil {
+		v := msg.GetPegOffsetBps()
+		out.PegOffsetBps = &v
+	}
 	return out, nil
 }
 
@@ -1562,6 +1479,8 @@ func parsePositionRow(row *sequencerpb.PositionRow) PositionRow {
 	if row.MarkPublishTimeSec != nil {
 		out.MarkPublishTimeSec = *row.MarkPublishTimeSec
 	}
+	out.TakeProfit = row.GetTakeProfit()
+	out.StopLoss = row.GetStopLoss()
 	return out
 }
 
@@ -1578,6 +1497,7 @@ func ParsePositionsSnapshot(msg *sequencerpb.PositionsSnapshot) *PositionsSnapsh
 		Rows:            rows,
 		ServerTimestamp: msg.ServerTimestamp,
 		Source:          parsePositionsSnapshotSource(msg.Source),
+		AsOfTx:          msg.AsOfTx,
 	}
 	if len(msg.CorrelationId) > 0 {
 		out.CorrelationID = correlationIDHex(msg.CorrelationId)
