@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/examples/internal/envloader"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/examples/internal/tradesafety"
 	godark "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk"
 )
 
@@ -205,5 +206,13 @@ func cancelOwn(ctx context.Context, client *godark.GodarkRestClient, orderID str
 		return err
 	}
 	fmt.Println("cancelled success=", can.Success, "order_id=", orderID)
-	return nil
+	open, err := client.GetOpenOrders(ctx)
+	if err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(open.Rows))
+	for _, row := range open.Rows {
+		ids = append(ids, row.OrderID)
+	}
+	return tradesafety.RequireAbsent(ids, orderID)
 }
