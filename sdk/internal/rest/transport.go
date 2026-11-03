@@ -28,6 +28,9 @@ type EnvelopeError struct {
 	RequestID string
 }
 
+// maxResponseBytes caps a REST response body read into memory.
+const maxResponseBytes = 16 << 20
+
 func (e *EnvelopeError) Error() string {
 	return fmt.Sprintf("rest envelope error code=%d message=%q", e.Code, e.Message)
 }
@@ -201,9 +204,12 @@ func (t *Transport) doJSONValue(ctx context.Context, method, path string, signer
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if len(respBody) > maxResponseBytes {
+		return nil, fmt.Errorf("read response: body exceeds %d bytes", maxResponseBytes)
 	}
 	if resp.StatusCode >= 400 {
 		se := &StatusError{

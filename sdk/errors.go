@@ -105,10 +105,23 @@ func (e *ConnectionError) Unwrap() error {
 }
 
 // EncryptionError is returned when AES-GCM encryption or decryption fails.
-type EncryptionError struct{ baseError }
+// AfterSend is true when the request was sent and only its reply could not
+// be opened, so the command may have been applied.
+type EncryptionError struct {
+	baseError
+	AfterSend bool
+}
 
 func newEncryptionError(msg string) *EncryptionError {
-	return &EncryptionError{baseError{Kind: "EncryptionError", Message: msg}}
+	return &EncryptionError{baseError: baseError{Kind: "EncryptionError", Message: msg}}
+}
+
+// newReplyEncryptionError is an EncryptionError for a reply that was received
+// but could not be decrypted or decoded.
+func newReplyEncryptionError(msg string) *EncryptionError {
+	e := newEncryptionError(msg)
+	e.AfterSend = true
+	return e
 }
 
 // TimeoutError is returned when a command does not receive an ack within the

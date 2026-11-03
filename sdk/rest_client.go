@@ -810,18 +810,15 @@ func plainRestReject(raw map[string]any) error {
 
 func (c *GodarkRestClient) decryptRestPlaintext(msg map[string]any, sealed *hpke.SealedSession) ([]byte, error) {
 	ctB64, _ := msg["encrypted_body"].(string)
-	if ctB64 == "" {
-		ctB64, _ = msg["ciphertext"].(string)
-	}
 	ct, err := base64.StdEncoding.DecodeString(ctB64)
 	if err != nil {
-		return nil, newEncryptionError(fmt.Sprintf("decode ack: %v", err))
+		return nil, newReplyEncryptionError(fmt.Sprintf("decode ack: %v", err))
 	}
 	nonce := coerceUint64(msg["nonce"])
 	fencingEpoch := coerceUint64(msg["fencing_epoch"])
 	messageType, _ := msg["message_type"].(string)
 	if messageType == "" {
-		messageType = "ack"
+		return nil, newReplyEncryptionError("sealed REST reply has no message_type")
 	}
 	aad, err := BuildResponseHeaderAAD(
 		c.accountBytes(), messageType, uint32(len(ct)), nonce, fencingEpoch,
@@ -833,7 +830,7 @@ func (c *GodarkRestClient) decryptRestPlaintext(msg map[string]any, sealed *hpke
 	nonceBytes := hpke.NonceFromU64(nonce)
 	pt, err := sealed.OpenS2C(nonceBytes[:], aad, ct)
 	if err != nil {
-		return nil, newEncryptionError(fmt.Sprintf("decrypt REST reply: %v", err))
+		return nil, newReplyEncryptionError(fmt.Sprintf("decrypt REST reply: %v", err))
 	}
 	return pt, nil
 }
@@ -946,24 +943,8 @@ func (c *GodarkRestClient) parseBatchModifyREST(raw map[string]any, sealed *hpke
 }
 
 func hasEncrypted(raw map[string]any) bool {
-	if v, ok := raw["encrypted"].(bool); ok && v {
-		return true
-	}
-	if s, _ := raw["encrypted_body"].(string); s != "" {
-		return true
-	}
-	if s, _ := raw["ciphertext"].(string); s != "" {
-		// Differentiate from the WS payload shape: if the response also
-		// carries a top-level `header`, we treat it as the encrypted REST
-		// ack envelope.
-		if _, hasHeader := raw["header"]; hasHeader {
-			return true
-		}
-		if _, hasMsgType := raw["message_type"]; hasMsgType {
-			return true
-		}
-	}
-	return false
+	s, _ := raw["encrypted_body"].(string)
+	return s != ""
 }
 
 func (c *GodarkRestClient) ensureReady() error {

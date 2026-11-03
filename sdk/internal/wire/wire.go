@@ -4,6 +4,8 @@ package wire
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
+	"math/big"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
@@ -93,7 +95,7 @@ func EncodeEncryptedPush(resp *edgepb.EncryptedEdgeResponse) ([]byte, error) {
 func DecodeBinaryFrame(bytes []byte) (*DecodedBinary, error) {
 	frame := &edgepb.TradingWsBinaryFrame{}
 	if err := proto.Unmarshal(bytes, frame); err != nil {
-		return &DecodedBinary{Kind: DecodedIgnored}, nil
+		return nil, fmt.Errorf("decode TradingWsBinaryFrame: %w", err)
 	}
 	switch body := frame.Body.(type) {
 	case *edgepb.TradingWsBinaryFrame_EncryptedPush:
@@ -109,15 +111,19 @@ func DecodeBinaryFrame(bytes []byte) (*DecodedBinary, error) {
 	}
 }
 
-// EncryptedPushToMessage maps an EncryptedEdgeResponse to the legacy JSON-shaped
-// transport.Message the client decrypt/dispatch path expects.
+// EncryptedPushToMessage maps an EncryptedEdgeResponse to the transport.Message
+// the client decrypt/dispatch path expects. It returns nil for a frame with no
+// header or a correlation id that is not 16 bytes.
 func EncryptedPushToMessage(push *edgepb.EncryptedEdgeResponse) map[string]any {
 	h := push.GetHeader()
 	if h == nil {
 		return nil
 	}
 	messageType := responseMessageTypeString(int32(h.GetMessageType()))
-	corr := correlationIDJSON(h.GetCorrelationId())
+	corr, ok := correlationIDDecimal(h.GetCorrelationId())
+	if !ok {
+		return nil
+	}
 	return map[string]any{
 		"type":           "encrypted_push",
 		"message_type":   messageType,
@@ -142,30 +148,23 @@ func responseMessageTypeString(mt int32) string {
 	return strings.ToLower(strings.TrimPrefix(name, "RESPONSE_MESSAGE_TYPE_"))
 }
 
-func correlationIDJSON(raw []byte) any {
+// correlationIDDecimal renders a 16-byte big-endian correlation id as the
+// decimal string the edge uses in JSON frames. An absent id is nil.
+func correlationIDDecimal(raw []byte) (any, bool) {
 	if len(raw) == 0 {
-		return nil
+		return nil, true
 	}
-	var buf [16]byte
-	n := len(raw)
-	if n > 16 {
-		n = 16
+	if len(raw) != 16 {
+		return nil, false
 	}
-	copy(buf[16-n:], raw[:n])
-	return hex.EncodeToString(buf[:])
+	return new(big.Int).SetBytes(raw).String(), true
 }
 
-// CorrelationKeyFromBytes returns the canonical lowercase-hex key used by the
-// transport for routing encrypted command acks.
+// CorrelationKeyFromBytes returns the lowercase-hex key used by the transport
+// for routing encrypted command acks, or "" unless raw is exactly 16 bytes.
 func CorrelationKeyFromBytes(raw []byte) string {
-	if len(raw) == 0 {
+	if len(raw) != 16 {
 		return ""
 	}
-	var buf [16]byte
-	n := len(raw)
-	if n > 16 {
-		n = 16
-	}
-	copy(buf[16-n:], raw[:n])
-	return hex.EncodeToString(buf[:])
+	return hex.EncodeToString(raw)
 }

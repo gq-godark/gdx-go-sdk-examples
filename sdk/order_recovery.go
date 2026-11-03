@@ -178,7 +178,8 @@ func isUnknownPlaceOutcome(err error) bool {
 	}
 	var ee *EncryptionError
 	if errors.As(err, &ee) {
-		return false
+		// A sent place whose reply cannot be opened may have been applied.
+		return ee.AfterSend
 	}
 	var env *rest.EnvelopeError
 	if errors.As(err, &env) {

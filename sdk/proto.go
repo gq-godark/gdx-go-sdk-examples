@@ -76,33 +76,19 @@ func correlationIDBodyBytes(raw []byte) []byte {
 
 // correlationIDFromWire parses the decimal u128 emitted by edge JSON responses
 // and returns the canonical 16-byte big-endian representation used in AAD.
+// Any other form (number, hex, signed) returns nil.
 func correlationIDFromWire(v any) []byte {
-	var text string
-	switch value := v.(type) {
-	case string:
-		text = strings.TrimSpace(value)
-	case float64:
-		text = fmt.Sprintf("%.0f", value)
-	case uint64:
-		text = fmt.Sprintf("%d", value)
-	case int64:
-		if value < 0 {
+	text, ok := v.(string)
+	if !ok || text == "" {
+		return nil
+	}
+	for _, r := range text {
+		if r < '0' || r > '9' {
 			return nil
-		}
-		text = fmt.Sprintf("%d", value)
-	default:
-		return nil
-	}
-	if text == "" {
-		return nil
-	}
-	if len(text) == 32 {
-		if b, err := hex.DecodeString(text); err == nil && len(b) == 16 {
-			return b
 		}
 	}
 	n, ok := new(big.Int).SetString(text, 10)
-	if !ok || n.Sign() <= 0 || n.BitLen() > 128 {
+	if !ok || n.BitLen() > 128 {
 		return nil
 	}
 	raw := n.Bytes()
@@ -444,8 +430,7 @@ func BuildGetOrderRequest(userUUID, correlationID []byte, orderID uint64, client
 // response header discriminant (`get_order` or `ack`). An ack with
 // ORDER_NOT_FOUND is authoritative only when carried by an explicit ack.
 func ParsePrivateGetOrder(messageType string, plaintext []byte) (*OrderRow, error) {
-	mt := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(messageType)), "-", "_")
-	switch mt {
+	switch messageType {
 	case "ack":
 		return nil, orderResultFromAckPlaintext(plaintext)
 	case "get_order":
@@ -611,22 +596,10 @@ func tpslStatusName(v commonpb.TpslStatus) string {
 }
 
 func closeReasonName(v commonpb.CloseReason) string {
-	switch v {
-	case commonpb.CloseReason_CLOSE_REASON_MANUAL:
-		return "MANUAL"
-	case commonpb.CloseReason_CLOSE_REASON_TAKE_PROFIT:
-		return "TAKE_PROFIT"
-	case commonpb.CloseReason_CLOSE_REASON_STOP_LOSS:
-		return "STOP_LOSS"
-	case commonpb.CloseReason_CLOSE_REASON_ADL:
-		return "ADL"
-	case commonpb.CloseReason_CLOSE_REASON_LIQUIDATION:
-		return "LIQUIDATION"
-	case commonpb.CloseReason_CLOSE_REASON_WIND_DOWN:
-		return "WIND_DOWN"
-	default:
+	if v == commonpb.CloseReason_CLOSE_REASON_UNSPECIFIED {
 		return ""
 	}
+	return strings.TrimPrefix(commonpb.CloseReason_name[int32(v)], "CLOSE_REASON_")
 }
 
 // BuildModifyOrderRequest serializes a bare ModifyOrderInput for the HPKE-sealed body.
@@ -846,11 +819,6 @@ func BuildResponseHeaderAADWithConn(userUUID []byte, messageType string, bodyLen
 	return proto.Marshal(hdr)
 }
 
-// normalizeExpectedSnapshotVariant maps a cleartext message_type to the decode key.
-func normalizeExpectedSnapshotVariant(messageType string) string {
-	return strings.ReplaceAll(messageType, "-", "_")
-}
-
 func nodeAckFromProto(ack *sequencerpb.AckMessage) *NodeAck {
 	out := &NodeAck{
 		Sequence:      ack.Sequence,
@@ -1051,15 +1019,11 @@ func accountSummaryFromProto(a *sequencerpb.AccountSummary) *AccountSummary {
 	}
 }
 
+// jsonStringField reads a decimal-string amount. A missing or non-string
+// value is "" (unknown), never "0".
 func jsonStringField(m map[string]any, key string) string {
-	switch v := m[key].(type) {
-	case string:
-		return v
-	case nil:
-		return ""
-	default:
-		return fmt.Sprint(v)
-	}
+	v, _ := m[key].(string)
+	return v
 }
 
 // ParseCleartextAccountUpdate maps a plaintext WebSocket account_update.
@@ -1113,7 +1077,7 @@ type NodeResponseVariant struct {
 func ParseNodeResponseVariant(data []byte, messageType ...string) (*NodeResponseVariant, error) {
 	variant := "ack"
 	if len(messageType) > 0 && messageType[0] != "" {
-		variant = normalizeExpectedSnapshotVariant(messageType[0])
+		variant = messageType[0]
 	}
 	return decodeNodeResponseVariant(data, variant)
 }
@@ -1496,7 +1460,7 @@ func ParseLeverageSettings(msg *sequencerpb.LeverageSettings) *LeverageSettings 
 // / encrypted_push envelope field). Unknown message types become
 // *UnknownSequencerPush.
 func ParseSequencerToEdgeMessage(data []byte, messageType string) (SequencerPush, error) {
-	switch strings.ReplaceAll(messageType, "-", "_") {
+	switch messageType {
 	case "order_update":
 		return ParseOrderUpdate(data)
 	case "positions_snapshot":
@@ -1528,14 +1492,18 @@ func ParseSequencerToEdgeMessage(data []byte, messageType string) (SequencerPush
 	}
 }
 
-var tpslLegNames = map[commonpb.TpslLeg]string{
-	commonpb.TpslLeg_TPSL_LEG_TAKE_PROFIT: "TAKE_PROFIT",
-	commonpb.TpslLeg_TPSL_LEG_STOP_LOSS:   "STOP_LOSS",
+func tpslLegName(v commonpb.TpslLeg) string {
+	if v == commonpb.TpslLeg_TPSL_LEG_UNSPECIFIED {
+		return ""
+	}
+	return strings.TrimPrefix(commonpb.TpslLeg_name[int32(v)], "TPSL_LEG_")
 }
 
-var tpslKindNames = map[commonpb.TpslKind]string{
-	commonpb.TpslKind_TPSL_KIND_ORDER:    "ORDER",
-	commonpb.TpslKind_TPSL_KIND_POSITION: "POSITION",
+func tpslKindName(v commonpb.TpslKind) string {
+	if v == commonpb.TpslKind_TPSL_KIND_UNSPECIFIED {
+		return ""
+	}
+	return strings.TrimPrefix(commonpb.TpslKind_name[int32(v)], "TPSL_KIND_")
 }
 
 func parseTpslUpdate(u *sequencerpb.TpslUpdate) *TpslUpdate {
@@ -1548,11 +1516,11 @@ func parseTpslUpdate(u *sequencerpb.TpslUpdate) *TpslUpdate {
 		TakeProfit:    u.GetTakeProfit(),
 		StopLoss:      u.GetStopLoss(),
 		Status:        tpslStatusName(u.Status),
-		Kind:          tpslKindNames[u.Kind],
+		Kind:          tpslKindName(u.Kind),
 		Timestamp:     u.Timestamp,
 	}
 	if u.FiredLeg != nil {
-		out.FiredLeg = tpslLegNames[u.GetFiredLeg()]
+		out.FiredLeg = tpslLegName(u.GetFiredLeg())
 	}
 	return out
 }

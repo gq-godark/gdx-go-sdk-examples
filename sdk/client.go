@@ -125,9 +125,8 @@ type ClientConfig struct {
 	// GDX_EDGE_URL → Environment preset.
 	BaseURL string
 
-	// Account is an optional Solana base58 account fallback when an older local
-	// edge omits `account`. Current edges always return it after login.
-	// Also read from GODARK_ACCOUNT / GDX_ACCOUNT.
+	// Account is not used: the WebSocket client takes the account from the
+	// login reply and refuses a reply without one.
 	Account string
 
 	// HpkeStaticPublicKeyHex pins the sequencer's 32-byte X25519 HPKE key.
@@ -216,15 +215,14 @@ type placeOutcomeWaiter struct {
 // in flight concurrently (replies match by correlation id). Push-stream
 // consumers (channels and callbacks) run concurrently with command issuance.
 type GodarkClient struct {
-	apiKeyID        string
-	privateKey      ed25519.PrivateKey
-	httpClient      *http.Client
-	baseURL         string
-	fallbackAccount string
-	symbolMap       map[string]int64
-	instrumentDecs  map[string]InstrumentDecimals
-	userSymbolMap   bool
-	bufSize         int
+	apiKeyID       string
+	privateKey     ed25519.PrivateKey
+	httpClient     *http.Client
+	baseURL        string
+	symbolMap      map[string]int64
+	instrumentDecs map[string]InstrumentDecimals
+	userSymbolMap  bool
+	bufSize        int
 	// commandTimeout is the budget for each step of place recovery
 	// (reconnect wait, then Get Order).
 	commandTimeout time.Duration
@@ -273,6 +271,8 @@ type GodarkClient struct {
 	intentionalClose     bool
 	reconnectMu          sync.Mutex
 	reconnectInProgress  bool
+	reconnectCancel      context.CancelFunc
+	hpkeResetup          atomic.Bool
 
 	placeMu              sync.Mutex
 	placeOutcomeWaiters  []*placeOutcomeWaiter
@@ -295,7 +295,6 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 	if strings.TrimSpace(cfg.BaseURL) != "" {
 		pinEnv = inferEnvironmentFromRestURL(cfg.BaseURL)
 	}
-	fallbackAccount := resolveAccount(cfg.Account)
 
 	symbolMap, decimalsMap := initialInstruments(cfg.SymbolMap, cfg.DecimalsMap)
 
@@ -325,7 +324,6 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 		privateKey:              creds.privateKey,
 		httpClient:              cfg.HTTPClient,
 		baseURL:                 baseURL,
-		fallbackAccount:         fallbackAccount,
 		symbolMap:               symbolMap,
 		instrumentDecs:          decimalsMap,
 		userSymbolMap:           cfg.SymbolMap != nil,
@@ -396,7 +394,6 @@ var reconnectBackoff atomic.Value
 
 func init() {
 	reconnectBackoff.Store(reconnectBackoffFunc(defaultReconnectBackoff))
-	sleepHook.Store(time.Sleep)
 	jitterRNG.r = rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0x9e3779b97f4a7c15))
 }
 
@@ -418,17 +415,22 @@ func reconnectDelay(attempt int, minWait time.Duration) time.Duration {
 	return d
 }
 
-var sleepHook atomic.Value // func(time.Duration)
+var sleepHook atomic.Pointer[func(time.Duration)]
 
-func sleepFor(d time.Duration) {
-	fn, _ := sleepHook.Load().(func(time.Duration))
-	if fn == nil || d <= 0 {
-		if d > 0 {
-			time.Sleep(d)
-		}
+func sleepFor(ctx context.Context, d time.Duration) {
+	if d <= 0 {
 		return
 	}
-	fn(d)
+	if fn := sleepHook.Load(); fn != nil {
+		(*fn)(d)
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
 }
 
 // jitterRNG is the seeded source for reconnect and login full jitter.
@@ -516,15 +518,9 @@ func (c *GodarkClient) connectSession(ctx context.Context) error {
 	}
 
 	account := stringValue(auth["account"])
-	if account == "" {
-		account = c.fallbackAccount
-	}
 	if _, err := identity.AccountToBytes(account); err != nil {
 		c.closeSession()
-		return newAuthenticationError(
-			"authentication succeeded but account is missing or invalid; " +
-				"set ClientConfig.Account or GODARK_ACCOUNT / GDX_ACCOUNT for a legacy local edge",
-		)
+		return newAuthenticationError("authentication succeeded but the login reply has no valid account")
 	}
 
 	c.mu.Lock()
@@ -611,8 +607,8 @@ func (c *GodarkClient) sessionSeqsSnapshot() []uint64 {
 	return out
 }
 
-// loginWithRateLimit sends login and, on 429 or 1429, waits at least
-// Retry-After before the next attempt. The wait is full jitter with that
+// loginWithRateLimit sends login and, on code 1429, waits at least
+// retry_after_ms before the next attempt. The wait is full jitter with that
 // floor. A place is never retried here.
 func (c *GodarkClient) loginWithRateLimit(ctx context.Context) (transport.Message, error) {
 	for loginTry := 0; ; loginTry++ {
@@ -626,7 +622,7 @@ func (c *GodarkClient) loginWithRateLimit(ctx context.Context) (transport.Messag
 		}
 		retryAfter, limited := authRetryAfter(auth)
 		if limited && loginTry < maxLoginRateRetries {
-			sleepFor(reconnectDelay(loginTry, retryAfter))
+			sleepFor(ctx, reconnectDelay(loginTry, retryAfter))
 			if ctx.Err() != nil {
 				c.closeSession()
 				return nil, newAuthenticationError(ctx.Err().Error())
@@ -651,8 +647,10 @@ func (c *GodarkClient) authenticateOnce(ctx context.Context) (transport.Message,
 	return c.transport.AuthenticateSigned(ctx, c.apiKeyID, ts, sig)
 }
 
-// authRetryAfter reports a login rate limit. Retry-After is seconds.
-// retry_after_ms is milliseconds. Codes 429 and 1429 are rate limits.
+// edgeCodeRateLimited is the edge reply code for a rate-limited request.
+const edgeCodeRateLimited = 1429
+
+// authRetryAfter reports a login rate limit and its retry_after_ms delay.
 func authRetryAfter(auth transport.Message) (time.Duration, bool) {
 	if auth == nil {
 		return 0, false
@@ -667,7 +665,7 @@ func authRetryAfter(auth transport.Message) (time.Duration, bool) {
 		code = int(v)
 	}
 	d, hasDelay := auth["retry_after"].(time.Duration)
-	limited := code == 429 || code == 1429
+	limited := code == edgeCodeRateLimited
 	if !limited {
 		return 0, false
 	}
@@ -681,6 +679,11 @@ func (c *GodarkClient) disconnectInternal() error {
 	c.mu.Lock()
 	c.intentionalClose = true
 	c.mu.Unlock()
+	c.reconnectMu.Lock()
+	if c.reconnectCancel != nil {
+		c.reconnectCancel()
+	}
+	c.reconnectMu.Unlock()
 	c.closeSession()
 	return nil
 }
@@ -978,14 +981,11 @@ func (c *GodarkClient) parseGetOrderResponse(msg transport.Message) (*OrderRow, 
 		}
 		return nil, newOrderError("expected get_order reply", "")
 	}
-	pt, err := c.decryptCommandPlaintext(msg, "get_order")
+	pt, err := c.decryptCommandPlaintext(msg)
 	if err != nil {
 		return nil, classifyGetOrderErr(err)
 	}
 	mt, _ := msg["message_type"].(string)
-	if mt == "" {
-		mt = "get_order"
-	}
 	row, err := ParsePrivateGetOrder(mt, pt)
 	if err != nil {
 		return nil, classifyGetOrderErr(err)
@@ -1383,7 +1383,11 @@ func (c *GodarkClient) handleSessionInvalidated(msg transport.Message) {
 	// and recovery sends one Get after setup finishes.
 	c.session.Reset()
 	c.transport.FailInFlightCommands()
+	if !c.hpkeResetup.CompareAndSwap(false, true) {
+		return
+	}
 	go func() {
+		defer c.hpkeResetup.Store(false)
 		if err := c.setupHpkeSession(context.Background()); err != nil {
 			c.emitError(err)
 			return
@@ -1435,14 +1439,20 @@ func (c *GodarkClient) maybeStartReconnect() {
 		return
 	}
 	c.reconnectInProgress = true
+	ctx, cancel := context.WithCancel(context.Background())
+	c.reconnectCancel = cancel
 	c.reconnectMu.Unlock()
-	go c.reconnectLoop()
+	go c.reconnectLoop(ctx)
 }
 
-func (c *GodarkClient) reconnectLoop() {
+func (c *GodarkClient) reconnectLoop(loopCtx context.Context) {
 	defer func() {
 		c.reconnectMu.Lock()
 		c.reconnectInProgress = false
+		if c.reconnectCancel != nil {
+			c.reconnectCancel()
+			c.reconnectCancel = nil
+		}
 		c.reconnectMu.Unlock()
 	}()
 
@@ -1460,7 +1470,7 @@ func (c *GodarkClient) reconnectLoop() {
 		delay := reconnectDelay(attempt, nextMin)
 		nextMin = 0
 		if delay > 0 {
-			sleepFor(delay)
+			sleepFor(loopCtx, delay)
 		}
 		attempt++
 
@@ -1601,9 +1611,6 @@ func (c *GodarkClient) parseOrderResponse(msg transport.Message) (*OrderAck, err
 		}
 		rejectText := stringValue(msg["reject_text"])
 		rawCode := msg["error_code"]
-		if num := coerceNumericErrorCode(rawCode); num != nil {
-			return nil, MakeOrderErrorFromCode(num, rejectText)
-		}
 		reason, _ := msg["error"].(string)
 		if reason == "" {
 			reason = rejectText
@@ -1620,7 +1627,7 @@ func (c *GodarkClient) parseOrderResponse(msg transport.Message) (*OrderAck, err
 
 func (c *GodarkClient) decryptAckPush(msg transport.Message) (*OrderAck, error) {
 	if failed, ok := msg["_decrypt_error"].(string); ok {
-		return nil, newEncryptionError("decrypt ack: " + failed)
+		return nil, newReplyEncryptionError("decrypt ack: " + failed)
 	}
 	if decrypted, ok := msg["_decrypted_plaintext"].([]byte); ok {
 		ack, isAck, err := ParseNodeResponseAck(decrypted)
@@ -1639,55 +1646,13 @@ func (c *GodarkClient) decryptAckPush(msg transport.Message) (*OrderAck, error) 
 		}
 		return &OrderAck{OrderID: strconv.FormatUint(ack.OrderID, 10), Success: true, Sequence: strconv.FormatUint(ack.Sequence, 10)}, nil
 	}
-	ctB64, _ := msg["encrypted_body"].(string)
-	ct, err := base64.StdEncoding.DecodeString(ctB64)
-	if err != nil {
-		return nil, newEncryptionError(fmt.Sprintf("decode ack body: %v", err))
-	}
-	nonce := coerceUint64(msg["nonce"])
-	fencingEpoch := coerceUint64(msg["fencing_epoch"])
-	messageType, _ := msg["message_type"].(string)
-	if messageType == "" {
-		messageType = "ack"
-	}
-
-	aad, err := BuildResponseHeaderAADWithConn(
-		c.accountBytes(), messageType, uint32(len(ct)), nonce, fencingEpoch,
-		correlationIDFromWire(msg["correlation_id"]), coerceUint64(msg["session_seq"]), c.messageConnID(msg),
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	pt, err := c.session.DecryptPush(nonce, aad, ct)
-	if err != nil {
-		return nil, newEncryptionError(fmt.Sprintf("decrypt ack: %v", err))
-	}
-	ack, isAck, err := ParseNodeResponseAck(pt)
-	if err != nil {
-		return nil, err
-	}
-	if !isAck {
-		return nil, newOrderError("expected ack inside encrypted push", "")
-	}
-	if !ack.Success {
-		if ack.ErrorCode != nil {
-			code := int32(*ack.ErrorCode)
-			return nil, MakeOrderErrorFromCode(&code, ack.RejectText)
-		}
-		return nil, MakeOrderErrorFromJSON(ack.RejectText, "")
-	}
-	return &OrderAck{
-		OrderID:  strconv.FormatUint(ack.OrderID, 10),
-		Success:  true,
-		Sequence: strconv.FormatUint(ack.Sequence, 10),
-	}, nil
+	return nil, newReplyEncryptionError("sealed reply was not decrypted")
 }
 
 // decryptCommandPlaintext decrypts an encrypted_push command response and
 // returns the plaintext NodeResponse bytes. Used by the mass-quote / batch
 // pipelines, which decode their own ack variants from the plaintext.
-func (c *GodarkClient) decryptCommandPlaintext(msg transport.Message, defaultMessageType string) ([]byte, error) {
+func (c *GodarkClient) decryptCommandPlaintext(msg transport.Message) ([]byte, error) {
 	mt, _ := msg["type"].(string)
 	switch mt {
 	case "error":
@@ -1704,32 +1669,9 @@ func (c *GodarkClient) decryptCommandPlaintext(msg transport.Message, defaultMes
 		return decrypted, nil
 	}
 	if failed, ok := msg["_decrypt_error"].(string); ok {
-		return nil, newEncryptionError("decrypt ack: " + failed)
+		return nil, newReplyEncryptionError("decrypt ack: " + failed)
 	}
-
-	ctB64, _ := msg["encrypted_body"].(string)
-	ct, err := base64.StdEncoding.DecodeString(ctB64)
-	if err != nil {
-		return nil, newEncryptionError(fmt.Sprintf("decode ack body: %v", err))
-	}
-	nonce := coerceUint64(msg["nonce"])
-	fencingEpoch := coerceUint64(msg["fencing_epoch"])
-	messageType, _ := msg["message_type"].(string)
-	if messageType == "" {
-		messageType = defaultMessageType
-	}
-	aad, err := BuildResponseHeaderAADWithConn(
-		c.accountBytes(), messageType, uint32(len(ct)), nonce, fencingEpoch,
-		correlationIDFromWire(msg["correlation_id"]), coerceUint64(msg["session_seq"]), c.messageConnID(msg),
-	)
-	if err != nil {
-		return nil, err
-	}
-	pt, err := c.session.DecryptPush(nonce, aad, ct)
-	if err != nil {
-		return nil, newEncryptionError(fmt.Sprintf("decrypt ack: %v", err))
-	}
-	return pt, nil
+	return nil, newReplyEncryptionError("sealed reply was not decrypted")
 }
 
 // MassQuote performs a bulk cancel-replace (market-maker mass quote) on one
@@ -1762,7 +1704,7 @@ func (c *GodarkClient) MassQuote(ctx context.Context, symbol string, legs []Mass
 	if err != nil {
 		return nil, err
 	}
-	pt, err := c.decryptCommandPlaintext(resp, "mass_quote_ack")
+	pt, err := c.decryptCommandPlaintext(resp)
 	if err != nil {
 		return nil, err
 	}
@@ -1828,7 +1770,7 @@ func (c *GodarkClient) BatchCancel(ctx context.Context, symbol string, orderIDs 
 	if err != nil {
 		return nil, err
 	}
-	pt, err := c.decryptCommandPlaintext(resp, "batch_cancel_ack")
+	pt, err := c.decryptCommandPlaintext(resp)
 	if err != nil {
 		return nil, err
 	}
@@ -1875,7 +1817,7 @@ func (c *GodarkClient) BatchModify(ctx context.Context, symbol string, legs []Ba
 	if err != nil {
 		return nil, err
 	}
-	pt, err := c.decryptCommandPlaintext(resp, "batch_modify_ack")
+	pt, err := c.decryptCommandPlaintext(resp)
 	if err != nil {
 		return nil, err
 	}
@@ -1896,7 +1838,7 @@ func (c *GodarkClient) BatchModify(ctx context.Context, symbol string, legs []Ba
 }
 
 func (c *GodarkClient) parseCountAckResponse(msg transport.Message, messageType string) (*CountAck, error) {
-	pt, err := c.decryptCommandPlaintext(msg, messageType)
+	pt, err := c.decryptCommandPlaintext(msg)
 	if err != nil {
 		return nil, err
 	}
@@ -1918,7 +1860,7 @@ func (c *GodarkClient) parseCountAckResponse(msg transport.Message, messageType 
 }
 
 func (c *GodarkClient) parseTpslAckResponse(msg transport.Message) (*TpslAck, error) {
-	pt, err := c.decryptCommandPlaintext(msg, "tpsl_ack")
+	pt, err := c.decryptCommandPlaintext(msg)
 	if err != nil {
 		return nil, err
 	}

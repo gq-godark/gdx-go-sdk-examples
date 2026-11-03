@@ -582,21 +582,15 @@ func (t *Transport) ResolveCommand(msg Message) bool {
 // only completes the waiter with that id: a late reply for another command
 // is dropped. Callers must hold pendingMu.
 func (t *Transport) resolveLocked(msg Message) bool {
-	rawCorr := msg["correlation_id"]
+	rawCorr, hasCorr := msg["correlation_id"]
 	corr := correlationKey(rawCorr)
+	if hasCorr && rawCorr != nil && corr == "" {
+		return false
+	}
 	if corr != "" {
 		if ch, ok := t.byCorr[corr]; ok {
 			t.deliverLocked(ch, msg)
 			return true
-		}
-		// float64 JSON numbers cannot hold 128 bits; match on the rounded value.
-		if f, ok := rawCorr.(float64); ok {
-			for key, ch := range t.byCorr {
-				if correlationKeyAsFloat(key) == f {
-					t.deliverLocked(ch, msg)
-					return true
-				}
-			}
 		}
 	}
 	if wireID, _ := msg["wire_id"].(string); wireID != "" {
@@ -629,15 +623,6 @@ func (t *Transport) deliverLocked(ch chan Message, msg Message) {
 	}
 }
 
-func correlationKeyAsFloat(key string) float64 {
-	n, ok := new(big.Int).SetString(key, 16)
-	if !ok {
-		return -1
-	}
-	f, _ := new(big.Float).SetInt(n).Float64()
-	return f
-}
-
 // forgetLocked removes ch from both keyed waiter maps. Callers hold pendingMu.
 func (t *Transport) forgetLocked(ch chan Message) {
 	for k, v := range t.byCorr {
@@ -652,55 +637,30 @@ func (t *Transport) forgetLocked(ch chan Message) {
 	}
 }
 
-// correlationKey normalizes a wire correlation id to a canonical lowercase-hex
-// key over the underlying 16 bytes. The request header stamps the id as hex
-// while edge responses return it as a decimal integer string, so both encodings
-// must map to the same key (matching the Java SDK's normalizeCorrelationKey).
+// correlationKey maps a reply's correlation id to the 32-hex routing key used
+// by SendBinaryCommand. The edge sends the u128 as a decimal string; any other
+// form is refused (empty key).
 func correlationKey(v any) string {
-	var s string
-	switch value := v.(type) {
-	case string:
-		s = value
-	case json.Number:
-		s = value.String()
-	case float64:
-		s = big.NewFloat(value).Text('f', 0)
-	case uint64:
-		s = fmt.Sprintf("%d", value)
-	case int64:
-		s = fmt.Sprintf("%d", value)
-	case int:
-		s = fmt.Sprintf("%d", value)
-	default:
+	s, ok := v.(string)
+	if !ok || s == "" || !isAllDigits(s) {
 		return ""
 	}
-	return correlationKeyFromString(s)
-}
-
-func correlationKeyFromString(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	var n *big.Int
-	var ok bool
-	switch {
-	case isAllDigits(s):
-		n, ok = new(big.Int).SetString(s, 10)
-	case len(s) == 32 && isHex(s):
-		n, ok = new(big.Int).SetString(s, 16)
-	default:
-		// Unknown format: fall back to a lowercased passthrough so at least
-		// identical encodings still match.
-		return strings.ToLower(s)
-	}
+	n, ok := new(big.Int).SetString(s, 10)
 	if !ok || n.Sign() <= 0 || n.BitLen() > 128 {
-		return strings.ToLower(s)
+		return ""
 	}
 	raw := n.Bytes()
 	out := make([]byte, 16)
 	copy(out[16-len(raw):], raw)
 	return hex.EncodeToString(out)
+}
+
+// correlationKeyFromString reads the 32-hex id the SDK stamps in a request header.
+func correlationKeyFromString(s string) string {
+	if len(s) != 32 || !isHex(s) {
+		return ""
+	}
+	return strings.ToLower(s)
 }
 
 func isAllDigits(s string) bool {
@@ -920,17 +880,12 @@ func (t *Transport) dispatch(msg Message) {
 			onAuth(msg)
 		}
 		return
-	case "hpke_setup_reply":
-		t.deliverHpkeSetupReply(msg)
+	case "hpke_setup_reply", "encrypted_push":
+		// Only valid as a binary TradingWsBinaryFrame.
 		return
 	case "session_invalidated":
 		if t.handler.OnSessionInvalidated != nil {
 			t.handler.OnSessionInvalidated(msg)
-		}
-		return
-	case "encrypted_push":
-		if t.handler.OnEncryptedPush != nil {
-			t.handler.OnEncryptedPush(msg)
 		}
 		return
 	case "ack":
@@ -1198,7 +1153,7 @@ func normalizeInboundMessage(msg Message) Message {
 		}
 		return Message{"type": "auth_result", "success": false, "error": "invalid auth response"}
 
-	case (op == "hpke.setup" || op == "hpke_setup") && code != 0:
+	case op == "hpke.setup" && code != 0:
 		// A failed setup is a JSON reply; a successful one is a binary frame.
 		errText := message
 		if errText == "" {
@@ -1259,10 +1214,12 @@ func normalizeInboundMessage(msg Message) Message {
 			if corr != nil {
 				out["correlation_id"] = corr
 			}
-			if ec := stringFromAny(msg["error_code"]); ec != "" {
-				out["error_code"] = ec
+			// An edge refusal carries a numeric WS admit code at the top
+			// level; a sequencer reject carries its symbolic bucket in data.
+			if ec, ok := msg["error_code"].(float64); ok {
+				out["error_code"] = strconv.FormatInt(int64(ec), 10)
 			} else if data != nil {
-				if ec := stringFromAny(data["error_code"]); ec != "" {
+				if ec, ok := data["error_code"].(string); ok && ec != "" {
 					out["error_code"] = ec
 				}
 			}
@@ -1290,8 +1247,7 @@ func normalizeInboundMessage(msg Message) Message {
 	return msg
 }
 
-// retryAfterFromData reads a login rate-limit delay. retry_after_ms is
-// milliseconds. Retry-After and retry_after are seconds, matching the HTTP header.
+// retryAfterFromData reads the login rate-limit delay from data.retry_after_ms.
 func retryAfterFromData(data map[string]any) (time.Duration, bool) {
 	if data == nil {
 		return 0, false
@@ -1301,25 +1257,6 @@ func retryAfterFromData(data map[string]any) (time.Duration, bool) {
 			n = 0
 		}
 		return time.Duration(n) * time.Millisecond, true
-	}
-	for _, key := range []string{"Retry-After", "retry_after"} {
-		if n, ok := jsonNumber(data[key]); ok {
-			if n < 0 {
-				n = 0
-			}
-			return time.Duration(n) * time.Second, true
-		}
-		if s, ok := data[key].(string); ok {
-			s = strings.TrimSpace(s)
-			if s == "" {
-				continue
-			}
-			n, err := strconv.Atoi(s)
-			if err != nil || n < 0 {
-				continue
-			}
-			return time.Duration(n) * time.Second, true
-		}
 	}
 	return 0, false
 }

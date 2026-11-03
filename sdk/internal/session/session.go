@@ -177,6 +177,11 @@ func (s *CryptoSession) DecryptPush(nonce uint64, aad, ciphertext []byte) ([]byt
 	if s.seenRecvNonces == nil {
 		s.seenRecvNonces = make(map[uint64]struct{})
 	}
+	// Another goroutine may have opened the same nonce while the lock was free.
+	if _, seen := s.seenRecvNonces[nonce]; seen {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("replay detected: push nonce %d already seen or too old", nonce)
+	}
 	s.seenRecvNonces[nonce] = struct{}{}
 	if nonce > s.recvHigh {
 		s.recvHigh = nonce
