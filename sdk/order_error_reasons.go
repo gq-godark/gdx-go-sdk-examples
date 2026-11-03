@@ -28,8 +28,6 @@ var orderErrorReasons = map[string]string{
 	"PEG_LIMIT_EXCEEDED":                  "pegged order limit reached",
 	"OPEN_ORDER_LIMIT_EXCEEDED":           "open order limit reached",
 	"PEG_PRICE_MODIFY_NOT_ALLOWED":        "pegged order price cannot be edited",
-	"ADJUST_MARGIN_INVALID_MODE":          "margin can only be adjusted on isolated positions",
-	"MARGIN_MODE_SWITCH_DENIED":           "close the position and cancel open orders first",
 	"INVALID_ORDER_ATTRIBUTES":            "invalid order",
 	"POSITION_LIMIT_EXCEEDED":             "order would cause position to exceed max size",
 	"ORACLE_UNAVAILABLE":                  "oracle price unavailable",

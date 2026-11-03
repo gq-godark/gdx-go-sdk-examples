@@ -4,10 +4,12 @@ package wire
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
 	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/hpke"
+	commonpb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/common/v1"
 	edgepb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/edge/v1"
 )
 
@@ -130,44 +132,14 @@ func EncryptedPushToMessage(push *edgepb.EncryptedEdgeResponse) map[string]any {
 }
 
 func responseMessageTypeString(mt int32) string {
-	switch mt {
-	case 1:
-		return "order_update"
-	case 2:
-		return "system_health"
-	case 3:
-		return "ack"
-	case 4:
-		return "open_orders_snapshot"
-	case 5:
-		return "positions_snapshot"
-	case 6:
-		return "balance_and_position"
-	case 7:
+	if commonpb.ResponseMessageType(mt) == commonpb.ResponseMessageType_RESPONSE_MESSAGE_TYPE_ACCOUNT_SUMMARY_UPDATE {
 		return "account_update"
-	case 8:
-		return "mass_quote_ack"
-	case 9:
-		return "batch_cancel_ack"
-	case 10:
-		return "batch_modify_ack"
-	case 11:
-		return "tpsl_update"
-	case 12:
-		return "leverage_settings"
-	case 13:
-		return "cancel_all_ack"
-	case 14:
-		return "close_all_ack"
-	case 15:
-		return "reverse_ack"
-	case 16:
-		return "tpsl_ack"
-	case 17:
-		return "get_order"
-	default:
+	}
+	name, ok := commonpb.ResponseMessageType_name[mt]
+	if !ok || mt == 0 {
 		return "unknown"
 	}
+	return strings.ToLower(strings.TrimPrefix(name, "RESPONSE_MESSAGE_TYPE_"))
 }
 
 func correlationIDJSON(raw []byte) any {

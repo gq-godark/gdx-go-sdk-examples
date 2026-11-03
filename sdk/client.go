@@ -247,8 +247,6 @@ type GodarkClient struct {
 	orderQueue              chan *OrderUpdate
 	tpslQueue               chan *TpslUpdate
 	posSnapshotQueue        chan *PositionsSnapshot
-	systemHealthQueue       chan *SystemHealthUpdate
-	balanceQueue            chan *BalanceUpdate
 	accountSummaryQueue     chan *AccountSummaryUpdate
 	fundingRateQueue        chan *FundingRateUpdate
 	leverageSettingsQueue   chan *LeverageSettings
@@ -259,8 +257,6 @@ type GodarkClient struct {
 	tpslCallbacks               []func(*TpslUpdate)
 	snapshotCallbacks           []func(*PositionsSnapshot)
 	openOrdersSnapshotCallbacks []func(*OpenOrdersSnapshot)
-	healthCallbacks             []func(*SystemHealthUpdate)
-	balanceCallbacks            []func(*BalanceUpdate)
 	accountSummaryCallbacks     []func(*AccountSummaryUpdate)
 	fundingCallbacks            []func(*FundingRateUpdate)
 	leverageSettingsCallbacks   []func(*LeverageSettings)
@@ -343,8 +339,6 @@ func NewClient(cfg ClientConfig) (*GodarkClient, error) {
 		orderQueue:              make(chan *OrderUpdate, bufSize),
 		tpslQueue:               make(chan *TpslUpdate, bufSize),
 		posSnapshotQueue:        make(chan *PositionsSnapshot, bufSize),
-		systemHealthQueue:       make(chan *SystemHealthUpdate, bufSize),
-		balanceQueue:            make(chan *BalanceUpdate, bufSize),
 		accountSummaryQueue:     make(chan *AccountSummaryUpdate, bufSize),
 		fundingRateQueue:        make(chan *FundingRateUpdate, bufSize),
 		leverageSettingsQueue:   make(chan *LeverageSettings, bufSize),
@@ -840,8 +834,8 @@ func (c *GodarkClient) CancelOrder(ctx context.Context, orderID string, symbol s
 }
 
 // CancelOrderByClientID loads the private order by client id, then cancels
-// the venue order id on the row's symbol. A terminal row (FILLED, CANCELLED, REJECTED,
-// TRIGGERED) returns OrderError ORDER_NOT_CANCELLABLE and sends no cancel.
+// the venue order id on the row's symbol. A terminal row (FILLED, CANCELLED or
+// REJECTED) returns OrderError ORDER_NOT_CANCELLABLE and sends no cancel.
 func (c *GodarkClient) CancelOrderByClientID(ctx context.Context, clientOrderID string) (*OrderAck, error) {
 	row, err := c.GetOrderByClientID(ctx, clientOrderID)
 	if err != nil {
@@ -1000,14 +994,14 @@ func (c *GodarkClient) parseGetOrderResponse(msg transport.Message) (*OrderRow, 
 }
 
 // ModifyOrder sends an encrypted modify command and waits for its ack.
-// At least one of newPrice, newQuantity, or newTriggerPrice must be non-nil.
+// At least one of newPrice or newQuantity must be non-nil.
 // Price/size args are decimal strings.
-func (c *GodarkClient) ModifyOrder(ctx context.Context, orderID, symbol string, newPrice, newQuantity, newTriggerPrice *string) (*OrderAck, error) {
+func (c *GodarkClient) ModifyOrder(ctx context.Context, orderID, symbol string, newPrice, newQuantity *string) (*OrderAck, error) {
 	if err := c.ensureReady(); err != nil {
 		return nil, err
 	}
-	if newPrice == nil && newQuantity == nil && newTriggerPrice == nil {
-		return nil, errors.New("ModifyOrder: at least one of newPrice / newQuantity / newTriggerPrice required")
+	if newPrice == nil && newQuantity == nil {
+		return nil, errors.New("ModifyOrder: at least one of newPrice / newQuantity required")
 	}
 	if symbol == "" {
 		return nil, errors.New("ModifyOrder: symbol is required (the order's market)")
@@ -1025,7 +1019,7 @@ func (c *GodarkClient) ModifyOrder(ctx context.Context, orderID, symbol string, 
 	if err != nil {
 		return nil, err
 	}
-	plaintext, err := BuildModifyOrderRequest(oid, c.accountBytes(), uint64(symbolID), newPrice, newQuantity, newTriggerPrice, corrID, decimals)
+	plaintext, err := BuildModifyOrderRequest(oid, c.accountBytes(), uint64(symbolID), newPrice, newQuantity, corrID, decimals)
 	if err != nil {
 		return nil, err
 	}
@@ -1241,14 +1235,6 @@ func (c *GodarkClient) TpslUpdates() <-chan *TpslUpdate { return c.tpslQueue }
 // position-book batches (initial / periodic / event).
 func (c *GodarkClient) PositionsSnapshots() <-chan *PositionsSnapshot { return c.posSnapshotQueue }
 
-// SystemHealthUpdates emits cluster-health pulses from the sequencer.
-func (c *GodarkClient) SystemHealthUpdates() <-chan *SystemHealthUpdate {
-	return c.systemHealthQueue
-}
-
-// BalanceUpdates emits the balance from each balance_and_position push.
-func (c *GodarkClient) BalanceUpdates() <-chan *BalanceUpdate { return c.balanceQueue }
-
 // AccountSummaries emits account summary pushes.
 // This is the same buffer OnAccountSummary delivers. Drain it, or the capped
 // channel drops the oldest unread update once it is full.
@@ -1289,20 +1275,6 @@ func (c *GodarkClient) OnTpslUpdate(cb func(*TpslUpdate)) {
 func (c *GodarkClient) OnPositionsSnapshot(cb func(*PositionsSnapshot)) {
 	c.cbMu.Lock()
 	c.snapshotCallbacks = append(c.snapshotCallbacks, cb)
-	c.cbMu.Unlock()
-}
-
-// OnSystemHealth registers a callback for sequencer / MPC cluster health pulses.
-func (c *GodarkClient) OnSystemHealth(cb func(*SystemHealthUpdate)) {
-	c.cbMu.Lock()
-	c.healthCallbacks = append(c.healthCallbacks, cb)
-	c.cbMu.Unlock()
-}
-
-// OnBalanceUpdate registers a callback for shielded-balance updates.
-func (c *GodarkClient) OnBalanceUpdate(cb func(*BalanceUpdate)) {
-	c.cbMu.Lock()
-	c.balanceCallbacks = append(c.balanceCallbacks, cb)
 	c.cbMu.Unlock()
 }
 
@@ -2069,8 +2041,7 @@ func isTerminalPlaceUpdate(update *OrderUpdate) bool {
 	}
 	return update.Status == OrderStatusRejected ||
 		update.Status == OrderStatusFilled ||
-		update.Status == OrderStatusCancelled ||
-		update.Status == OrderStatusTriggered
+		update.Status == OrderStatusCancelled
 }
 
 func (c *GodarkClient) registerPlaceOutcomeWaiter() *placeOutcomeWaiter {
@@ -2197,18 +2168,6 @@ func (c *GodarkClient) dispatchSequencerPush(parsed SequencerPush) {
 		c.dispatchPositionsSnapshot(v)
 	case *AccountSummaryUpdate:
 		c.dispatchAccountSummary(v)
-	case *SystemHealthUpdate:
-		nonBlockingSend(c.systemHealthQueue, v)
-		for _, cb := range callbacksOf(c, &c.healthCallbacks) {
-			safeCall(cb, v)
-		}
-	case *BalanceAndPositionPush:
-		if v.Balance != nil {
-			c.dispatchBalance(v.Balance)
-		}
-		if v.Positions != nil {
-			c.dispatchPositionsSnapshot(v.Positions)
-		}
 	case *LeverageSettings:
 		nonBlockingSend(c.leverageSettingsQueue, v)
 		for _, cb := range callbacksOf(c, &c.leverageSettingsCallbacks) {
@@ -2581,13 +2540,6 @@ func safeCallNoArg(cb func()) { defer func() { _ = recover() }(); cb() }
 func safeCall[T any](cb func(T), v T) {
 	defer func() { _ = recover() }()
 	cb(v)
-}
-
-func (c *GodarkClient) dispatchBalance(v *BalanceUpdate) {
-	nonBlockingSend(c.balanceQueue, v)
-	for _, cb := range callbacksOf(c, &c.balanceCallbacks) {
-		safeCall(cb, v)
-	}
 }
 
 func (c *GodarkClient) dispatchAccountSummary(v *AccountSummaryUpdate) {

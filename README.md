@@ -92,7 +92,7 @@ string `Price` / `Quantity`, read positions (`GetPositions` or
 `funding_rate`. Unknown channels, including `trades`, error on the subscribe
 waiter. There is no trades channel on `/ws/v1`.
 
-A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. If the place outcome is unknown, query Get Order by that client id before retrying, then cancel the returned venue order id. Disconnect does not cancel resting orders. `SlippageBps` is only for `MARKET` and `STOP_MARKET`. `PEG` is incompatible with post-only.
+A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. If the place outcome is unknown, query Get Order by that client id before retrying, then cancel the returned venue order id. Disconnect does not cancel resting orders. `SlippageBps` is only for `MARKET`. `PEG` is incompatible with post-only.
 
 The `replace gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk => ./sdk` directive in
 `go.mod` resolves the SDK from the vendored copy, so `go build` never has

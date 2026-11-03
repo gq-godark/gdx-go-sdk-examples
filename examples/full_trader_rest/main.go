@@ -165,7 +165,7 @@ func run(ctx context.Context, client *godark.GodarkRestClient) int {
 		cancelOwn(ctx, client, ack.OrderID, placedAt)
 		return 1
 	}
-	mod, err := client.ModifyOrder(ctx, ack.OrderID, symbol, &newPrice, nil, nil)
+	mod, err := client.ModifyOrder(ctx, ack.OrderID, symbol, &newPrice, nil)
 	if err != nil {
 		envloader.PrintOrderError("ModifyOrder", err)
 		if cerr := cancelOwn(ctx, client, ack.OrderID, placedAt); cerr != nil {

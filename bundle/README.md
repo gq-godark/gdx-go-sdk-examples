@@ -3,8 +3,8 @@
 This package provides the GoDark Go SDK and minimal examples for encrypted
 darkpool trading.
 
-Order types: `MARKET`, `LIMIT`, `PEG`, `STOP_MARKET`, `STOP_LIMIT`.
-`SlippageBps` is valid only on `MARKET` and `STOP_MARKET`. `PEG` cannot be
+Order types: `MARKET`, `LIMIT`, `PEG`.
+`SlippageBps` is valid only on `MARKET`. `PEG` cannot be
 combined with post-only. Prices and sizes are decimal Go strings.
 
 ## Package contents
@@ -189,7 +189,7 @@ func main() {
 }
 ```
 
-`SlippageBps` belongs only on `MARKET` and `STOP_MARKET`. Do not set post-only
+`SlippageBps` belongs only on `MARKET`. Do not set post-only
 on a `PEG` order.
 
 See `SDK_REFERENCE.md` for the full client API.

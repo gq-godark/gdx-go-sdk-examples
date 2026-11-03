@@ -19,7 +19,6 @@ import (
 	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/identity"
 	commonpb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/common/v1"
 	edgepb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/edge/v1"
-	healthpb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/health/v1"
 	sequencerpb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/sequencer/v1"
 )
 
@@ -30,14 +29,12 @@ import (
 // mirrored from rust's `EdgeMessage::Unknown`.
 type SequencerPush interface{ isSequencerPush() }
 
-func (*OrderUpdate) isSequencerPush()            {}
-func (*TpslUpdate) isSequencerPush()             {}
-func (*PositionsSnapshot) isSequencerPush()      {}
-func (*SystemHealthUpdate) isSequencerPush()     {}
-func (*BalanceAndPositionPush) isSequencerPush() {}
-func (*LeverageSettings) isSequencerPush()       {}
-func (*AccountSummaryUpdate) isSequencerPush()   {}
-func (*UnknownSequencerPush) isSequencerPush()   {}
+func (*OrderUpdate) isSequencerPush()          {}
+func (*TpslUpdate) isSequencerPush()           {}
+func (*PositionsSnapshot) isSequencerPush()    {}
+func (*LeverageSettings) isSequencerPush()     {}
+func (*AccountSummaryUpdate) isSequencerPush() {}
+func (*UnknownSequencerPush) isSequencerPush() {}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -229,13 +226,6 @@ func BuildPlaceOrderRequest(
 	}
 	if options.PegOffsetBps != nil {
 		place.PegOffsetBps = options.PegOffsetBps
-	}
-	if options.TriggerPrice != nil {
-		s, err := NormalizeDecimal(*options.TriggerPrice, decimals.PriceDecimals)
-		if err != nil {
-			return nil, fmt.Errorf("trigger_price: %w", err)
-		}
-		place.TriggerPrice = &s
 	}
 	if options.TakeProfitPrice != nil {
 		s, err := NormalizeDecimal(*options.TakeProfitPrice, decimals.PriceDecimals)
@@ -519,7 +509,6 @@ func openOrderRowFromProto(r *sequencerpb.OpenOrderRow) OpenOrderRow {
 		PostOnly:      r.GetPostOnly(),
 		TakeProfit:    r.GetTakeProfit(),
 		StopLoss:      r.GetStopLoss(),
-		TriggerPrice:  r.GetTriggerPrice(),
 	}
 	if r.ExpiryTime != nil {
 		v := r.GetExpiryTime()
@@ -585,9 +574,6 @@ func orderRowFromProto(row *sequencerpb.OrderRow) *OrderRow {
 		v := row.GetPegOffsetBps()
 		out.PegOffsetBps = &v
 	}
-	if row.TriggerPrice != nil {
-		out.TriggerPrice = row.GetTriggerPrice()
-	}
 	if row.AvgFillPrice != nil {
 		out.AvgFillPrice = row.GetAvgFillPrice()
 	}
@@ -610,25 +596,18 @@ func orderRowFromProto(row *sequencerpb.OrderRow) *OrderRow {
 		v := row.GetTerminalTimestamp()
 		out.TerminalTimestamp = &v
 	}
-	if row.TriggeredOrderId != nil {
-		out.TriggeredOrderID = strconv.FormatUint(row.GetTriggeredOrderId(), 10)
-	}
 	return out
 }
 
 func tpslStatusName(v commonpb.TpslStatus) string {
-	switch v {
-	case commonpb.TpslStatus_TPSL_STATUS_PENDING:
-		return "PENDING"
-	case commonpb.TpslStatus_TPSL_STATUS_ACTIVE:
-		return "ACTIVE"
-	case commonpb.TpslStatus_TPSL_STATUS_TRIGGERED:
-		return "TRIGGERED"
-	case commonpb.TpslStatus_TPSL_STATUS_CANCELLED:
-		return "CANCELLED"
-	default:
+	if v == commonpb.TpslStatus_TPSL_STATUS_UNSPECIFIED {
 		return ""
 	}
+	name, ok := commonpb.TpslStatus_name[int32(v)]
+	if !ok {
+		return ""
+	}
+	return strings.TrimPrefix(name, "TPSL_STATUS_")
 }
 
 func closeReasonName(v commonpb.CloseReason) string {
@@ -657,7 +636,6 @@ func BuildModifyOrderRequest(
 	symbolID uint64,
 	newPrice *string,
 	newQuantity *string,
-	newTriggerPrice *string,
 	correlationID []byte,
 	decimals InstrumentDecimals,
 ) ([]byte, error) {
@@ -677,11 +655,6 @@ func BuildModifyOrderRequest(
 		return nil, fmt.Errorf("new_quantity: %w", err)
 	}
 	modify.NewQuantity = nq
-	nt, err := formatOptDecimal(newTriggerPrice, decimals.PriceDecimals)
-	if err != nil {
-		return nil, fmt.Errorf("new_trigger_price: %w", err)
-	}
-	modify.NewTriggerPrice = nt
 	return proto.Marshal(modify)
 }
 
@@ -1433,12 +1406,8 @@ func ParseOrderUpdate(data []byte) (*OrderUpdate, error) {
 	if msg.TradingFee != nil {
 		out.TradingFee = *msg.TradingFee
 	}
-	if msg.TriggeredOrderId != nil {
-		out.TriggeredOrderID = strconv.FormatUint(*msg.TriggeredOrderId, 10)
-	}
 	out.TakeProfit = msg.GetTakeProfit()
 	out.StopLoss = msg.GetStopLoss()
-	out.TriggerPrice = msg.GetTriggerPrice()
 	if msg.PegOffsetBps != nil {
 		v := msg.GetPegOffsetBps()
 		out.PegOffsetBps = &v
@@ -1536,40 +1505,6 @@ func ParseSequencerToEdgeMessage(data []byte, messageType string) (SequencerPush
 			return nil, err
 		}
 		return ParsePositionsSnapshot(&s), nil
-	case "system_health":
-		var h healthpb.HealthReport
-		if err := proto.Unmarshal(data, &h); err != nil {
-			return nil, err
-		}
-		return &SystemHealthUpdate{
-			ComponentID:    h.ComponentId,
-			State:          int32(h.State),
-			Serving:        h.Serving,
-			Cause:          h.Cause,
-			UpdatedAtNanos: h.UpdatedAtNanos,
-			Sequence:       h.Sequence,
-			SchemaVersion:  h.SchemaVersion,
-		}, nil
-	case "balance_and_position":
-		var bp sequencerpb.BalanceAndPosition
-		if err := proto.Unmarshal(data, &bp); err != nil {
-			return nil, err
-		}
-		out := &BalanceAndPositionPush{EventType: bp.EventType, ServerTimestamp: bp.ServerTimestamp}
-		if b := bp.BalData; b != nil {
-			out.Balance = &BalanceUpdate{
-				Account:           accountBytesToString(b.Account),
-				BalanceRaw:        b.BalanceRaw,
-				Timestamp:         b.Timestamp,
-				Balance:           b.Balance,
-				SignedBalance8dp:  b.SignedBalance_8Dp,
-				FreeCollateral8dp: b.FreeCollateral_8Dp,
-			}
-		}
-		if bp.PosData != nil {
-			out.Positions = ParsePositionsSnapshot(bp.PosData)
-		}
-		return out, nil
 	case "leverage_settings":
 		var ls sequencerpb.LeverageSettings
 		if err := proto.Unmarshal(data, &ls); err != nil {

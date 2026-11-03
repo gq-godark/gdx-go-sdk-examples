@@ -66,15 +66,15 @@ Both examples share `examples/internal/envloader/envloader.go` for `.env`
 loading and `OrderError` pretty-printing.
 
 `PlaceOrderRequest.Options` (`PlaceOrderOptions`) includes `ReduceOnly`, `PostOnly`,
-`StpMode`, `PegOffsetBps`, `TriggerPrice`, `TakeProfitPrice`, `StopLossPrice`,
+`StpMode`, `PegOffsetBps`, `TakeProfitPrice`, `StopLossPrice`,
 `SlippageBps`, and `QuoteNotional`. Prices and sizes on place/modify/mass-quote/
 batch-modify/TP-SL (including `QuoteNotional`, min fill, and trigger) are
 **decimal `string` / `*string` only** — `float64` / int fields and
 `FormatDecimal` are not part of the public trading API. Pass literals such as
 `"100.5"` / `"0.001"`, or format locally with `strconv` / `math/big` /
 shopspring/decimal; `NormalizeDecimal` validates against instrument
-`price_decimals` / `quantity_decimals`. `SlippageBps` is only for `MARKET`
-and `STOP_MARKET`; omit it (nil) to use the venue max walk cap. `PEG` is
+`price_decimals` / `quantity_decimals`. `SlippageBps` is only for `MARKET`;
+omit it (nil) to use the venue max walk cap. `PEG` is
 incompatible with post-only. A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. Query by that id before retrying an unknown place, then cancel the venue order id. Disconnect does not cancel resting orders.
 See `bundle/SDK_REFERENCE.md` for recipient-facing trading-command examples.
 
@@ -121,7 +121,7 @@ The PR is annotated with a checklist: review the descriptor diff under
 ## Private-order contract
 
 The client order id rule, the 24-hour lock, the REJECTED row with order id
-`0`, TRIGGERED stop parents, place recovery (HTTP 408 / 500 / 502 / 503 / 504,
+`0`, place recovery (HTTP 408 / 500 / 502 / 503 / 504,
 transport errors, and timeouts are an unknown outcome), and
 cancel-by-client-id are documented in `bundle/SDK_REFERENCE.md`
 ("Client order ids and place recovery") and in the upstream SDK README.

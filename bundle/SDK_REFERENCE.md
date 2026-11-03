@@ -150,7 +150,7 @@ cancelAck, err := client.CancelOrder(ctx, ack.OrderID, "BTC-USDC-PERP")
 
 // newPrice stays a post-only limit at least 500 from the live mark.
 modAck, err := client.ModifyOrder(ctx, ack.OrderID, "BTC-USDC-PERP",
-    &newPrice, /*newQuantity*/ nil, /*newTriggerPrice*/ nil)
+    &newPrice, /*newQuantity*/ nil)
 ```
 
 **Rule:** prices and sizes on place/modify/mass-quote/batch-modify/TP-SL
@@ -158,9 +158,9 @@ modAck, err := client.ModifyOrder(ctx, ack.OrderID, "BTC-USDC-PERP",
 `*string` only — not `float64` / int. Pass literals (`"0.001"`) or
 format locally; the SDK has no float→string helper on the trading path.
 `PlaceOrderRequest.Options` (`PlaceOrderOptions`) includes `ReduceOnly`,
-`PostOnly`, `StpMode`, `PegOffsetBps`, `TriggerPrice`, `TakeProfitPrice`,
+`PostOnly`, `StpMode`, `PegOffsetBps`, `TakeProfitPrice`,
 `StopLossPrice`, `SlippageBps`, and `QuoteNotional`. `SlippageBps` is accepted
-only on `MARKET` and `STOP_MARKET`. Omit it (nil) to use the venue max walk
+only on `MARKET`. Omit it (nil) to use the venue max walk
 cap. `PEG` (`PegOffsetBps`) is incompatible with post-only. Set
 `ClientOrderID` on the encrypted place. The sequencer owns the live mapping. Query by that id before retrying an unknown place, then cancel the venue order id.
 
@@ -178,10 +178,8 @@ localnet ticks are BTC 0.5, ETH 0.05, SOL 0.01). Instrument `status` can be
   - An admission reject does not lock the id. `GetOrderByClientID` returns
     a row with `OrderID` `"0"`, status `REJECTED`, and `RejectReasonCode`
     until a new place reuses the id.
-  - A fired stop updates the parent to `TRIGGERED`; `TriggeredOrderID` is
-    the child venue id.
   - `CancelOrderByClientID` cancels on the row's symbol and refuses a
-    FILLED, CANCELLED, REJECTED, or TRIGGERED row (`ORDER_NOT_CANCELLABLE`).
+    FILLED, CANCELLED, or REJECTED row (`ORDER_NOT_CANCELLABLE`).
   - A place that times out, gets HTTP 408 / 500 / 502 / 503 / 504, or
     loses the connection has an unknown outcome. With a client id, the SDK
     runs Get Order by that id on a fresh deadline: a row is the place
@@ -208,8 +206,6 @@ for upd := range client.OrderUpdates() {
 
 client.OnPositionsSnapshot(func(s *godark.PositionsSnapshot) { ... })
 client.OnPositionsSnapshot(func(s *godark.PositionsSnapshot) { ... })
-client.OnSystemHealth(func(h *godark.SystemHealthUpdate) { ... })
-client.OnBalanceUpdate(func(b *godark.BalanceUpdate) { ... })
 client.OnAccountSummary(func(a *godark.AccountSummaryUpdate) { ... })
 client.OnFundingRateUpdate(func(f *godark.FundingRateUpdate) { ... })
 

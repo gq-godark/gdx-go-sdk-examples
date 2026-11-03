@@ -95,7 +95,7 @@ func withPlaceClientOrderID(opts PlaceOrderOptions, clientOrderID string) PlaceO
 
 func isTerminalOrderStatus(s OrderStatus) bool {
 	switch s {
-	case OrderStatusFilled, OrderStatusCancelled, OrderStatusRejected, OrderStatusTriggered:
+	case OrderStatusFilled, OrderStatusCancelled, OrderStatusRejected:
 		return true
 	}
 	return false
@@ -247,8 +247,7 @@ func recoveryContext(budget time.Duration) (context.Context, context.CancelFunc)
 
 // recoverUnknownPlace queries Get Order by client id after a place that did
 // not finish with a definitive ack. query owns its context and deadline (see
-// recoveryContext). A found row is returned as the place result (TRIGGERED
-// counts as placed). Confirmed absence is OrderNotFoundError (caller may
+// recoveryContext). A found row is returned as the place result. Confirmed absence is OrderNotFoundError (caller may
 // retry). A failed query is UnknownOutcomeError and does not place again.
 func recoverUnknownPlace(
 	clientOrderID string,

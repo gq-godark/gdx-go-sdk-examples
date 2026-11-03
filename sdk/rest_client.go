@@ -322,8 +322,8 @@ func (c *GodarkRestClient) CancelOrder(ctx context.Context, orderID, symbol stri
 }
 
 // CancelOrderByClientID loads the private order by client id, then cancels
-// the venue order id on the row's symbol. A terminal row (FILLED, CANCELLED,
-// REJECTED, TRIGGERED) returns OrderError ORDER_NOT_CANCELLABLE and sends no cancel.
+// the venue order id on the row's symbol. A terminal row (FILLED, CANCELLED or
+// REJECTED) returns OrderError ORDER_NOT_CANCELLABLE and sends no cancel.
 func (c *GodarkRestClient) CancelOrderByClientID(ctx context.Context, clientOrderID string) (*OrderAck, error) {
 	row, err := c.GetOrderByClientID(ctx, clientOrderID)
 	if err != nil {
@@ -351,12 +351,12 @@ func (c *GodarkRestClient) cancelOrderID(ctx context.Context, orderID, symbolID 
 // ModifyOrder sends an encrypted modify on POST /api/v1/orders; the order id
 // travels only in the sealed body. symbol is the order's market. Price/size
 // args are decimal strings.
-func (c *GodarkRestClient) ModifyOrder(ctx context.Context, orderID, symbol string, newPrice, newQuantity, newTriggerPrice *string) (*OrderAck, error) {
+func (c *GodarkRestClient) ModifyOrder(ctx context.Context, orderID, symbol string, newPrice, newQuantity *string) (*OrderAck, error) {
 	if err := c.ensureReady(); err != nil {
 		return nil, err
 	}
-	if newPrice == nil && newQuantity == nil && newTriggerPrice == nil {
-		return nil, errors.New("ModifyOrder: at least one of newPrice / newQuantity / newTriggerPrice required")
+	if newPrice == nil && newQuantity == nil {
+		return nil, errors.New("ModifyOrder: at least one of newPrice / newQuantity required")
 	}
 	if symbol == "" {
 		return nil, errors.New("ModifyOrder: symbol is required (the order's market)")
@@ -374,7 +374,7 @@ func (c *GodarkRestClient) ModifyOrder(ctx context.Context, orderID, symbol stri
 	if err != nil {
 		return nil, err
 	}
-	plaintext, err := BuildModifyOrderRequest(oid, c.accountBytes(), uint64(symbolID), newPrice, newQuantity, newTriggerPrice, corrID, decimals)
+	plaintext, err := BuildModifyOrderRequest(oid, c.accountBytes(), uint64(symbolID), newPrice, newQuantity, corrID, decimals)
 	if err != nil {
 		return nil, err
 	}
@@ -632,7 +632,7 @@ func (c *GodarkRestClient) AwaitTerminalStatus(ctx context.Context, orderID stri
 	}
 	deadline := time.Now().Add(timeout)
 	terminal := map[string]struct{}{
-		"FILLED": {}, "CANCELLED": {}, "REJECTED": {}, "TRIGGERED": {},
+		"FILLED": {}, "CANCELLED": {}, "REJECTED": {},
 	}
 	for time.Now().Before(deadline) {
 		row, err := c.GetOrder(ctx, orderID)

@@ -4,10 +4,10 @@
 //
 //  1. Load credentials from `.env` / environment.
 //  2. Connect: Ed25519-signed WebSocket login, then HPKE.
-//  3. Wire up channel-first push receivers (order / position / health / etc.).
+//  3. Wire up channel-first push receivers (order / position / account / etc.).
 //  4. Subscribe to the private order + position channels.
 //  5. Place, modify, and cancel orders. Prices and sizes are decimal strings.
-//     SlippageBps is only for MARKET and STOP_MARKET. PEG is incompatible
+//     SlippageBps is only for MARKET. PEG is incompatible
 //     with post-only. ClientOrderID is sealed inside the encrypted place.
 //     The sequencer owns the live mapping.
 //     Prices are rounded to the instrument tick_size.
@@ -60,8 +60,8 @@ func main() {
 	fmt.Println(sep)
 	fmt.Println("  GoDark Go SDK -- Trader Reference Example")
 	fmt.Println(sep)
-	fmt.Println("Order types: MARKET, LIMIT, PEG, STOP_MARKET, STOP_LIMIT")
-	fmt.Println("SlippageBps: MARKET and STOP_MARKET only. PEG cannot be post-only.")
+	fmt.Println("Order types: MARKET, LIMIT, PEG")
+	fmt.Println("SlippageBps: MARKET only. PEG cannot be post-only.")
 
 	edge := envloader.First("GODARK_EDGE_URL", "GDX_EDGE_URL")
 	wsURL := envloader.WSOrigin(edge)
@@ -241,7 +241,7 @@ func main() {
 		return
 	}
 	fmt.Printf("Modifying order price to %s...\n", modifyPx)
-	if mAck, mErr := client.ModifyOrder(ctx, buyAck.OrderID, symbol, &modifyPx, nil, nil); mErr != nil {
+	if mAck, mErr := client.ModifyOrder(ctx, buyAck.OrderID, symbol, &modifyPx, nil); mErr != nil {
 		envloader.PrintOrderError("Modify rejected", mErr)
 		exitCode = 1
 		return
@@ -437,8 +437,6 @@ func main() {
 
 	// Drain anything that arrived during the session.
 	snapCount := drainPositionsSnapshots(client)
-	healthCount := drainHealth(client)
-	balanceCount := drainBalances(client)
 	accountCount := drainAccountSummaries(client)
 	fundingCount := drainFunding(client)
 
@@ -453,8 +451,8 @@ func main() {
 leverageDrained:
 	fmt.Println(sep)
 	fmt.Println("  Session complete")
-	fmt.Printf("  Pushes: snapshots=%d  health=%d  balance=%d  account=%d  funding=%d  leverage=%d\n",
-		snapCount, healthCount, balanceCount, accountCount, fundingCount, leverageCount.Load())
+	fmt.Printf("  Pushes: snapshots=%d  account=%d  funding=%d  leverage=%d\n",
+		snapCount, accountCount, fundingCount, leverageCount.Load())
 	fmt.Println(sep)
 }
 
@@ -528,35 +526,6 @@ func drainPositionsSnapshots(c *godark.GodarkClient) int {
 				fmt.Printf("  -> symbol=%d  side=%s  size=%s  entry=%s  mark=%s\n",
 					row.SymbolID, row.Side, row.Size, row.EntryPrice, mark)
 			}
-		default:
-			return count
-		}
-	}
-}
-
-func drainHealth(c *godark.GodarkClient) int {
-	count := 0
-	ch := c.SystemHealthUpdates()
-	for {
-		select {
-		case h := <-ch:
-			count++
-			fmt.Printf("HEALTH component=%s  state=%d  serving=%v  cause=%q\n",
-				h.ComponentID, h.State, h.Serving, h.Cause)
-		default:
-			return count
-		}
-	}
-}
-
-func drainBalances(c *godark.GodarkClient) int {
-	count := 0
-	ch := c.BalanceUpdates()
-	for {
-		select {
-		case b := <-ch:
-			count++
-			fmt.Printf("BAL    balance_raw=%d\n", b.BalanceRaw)
 		default:
 			return count
 		}

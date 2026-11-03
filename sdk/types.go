@@ -29,8 +29,6 @@ type PlaceOrderOptions struct {
 	ClientOrderID string
 	// PegOffsetBps is signed bps vs Pyth mark for PEG orders.
 	PegOffsetBps *int32
-	// TriggerPrice is the mark trigger for STOP_MARKET / STOP_LIMIT orders.
-	TriggerPrice *string
 	// TakeProfitPrice attaches TP at placement (optional; may also use AmendTpsl).
 	TakeProfitPrice *string
 	// StopLossPrice attaches SL at placement (optional; may also use AmendTpsl).
@@ -187,13 +185,9 @@ type OrderUpdate struct {
 	// TradingFee is an exact decimal string, including a leading minus for maker
 	// rebates. Empty when the proto field is absent.
 	TradingFee string
-	// TriggeredOrderID is the venue id of the spawned child when a stop
-	// parent becomes TRIGGERED. Empty when absent.
-	TriggeredOrderID string
-	// TakeProfit, StopLoss and TriggerPrice are decimal strings; empty when absent.
-	TakeProfit   string
-	StopLoss     string
-	TriggerPrice string
+	// TakeProfit and StopLoss are decimal strings; empty when absent.
+	TakeProfit string
+	StopLoss   string
 	// PegOffsetBps is set for PEG orders.
 	PegOffsetBps *int32
 }
@@ -265,7 +259,6 @@ type OrderRow struct {
 	TpslStatus        string
 	CloseReason       string
 	PegOffsetBps      *int32
-	TriggerPrice      string
 	AvgFillPrice      string
 	CancelReason      CancelReason
 	RejectReasonCode  *uint32
@@ -273,9 +266,6 @@ type OrderRow struct {
 	TradingFee        string
 	TerminalTimestamp *uint64
 	ClientOrderID     string
-	// TriggeredOrderID is the venue id of the child order on a TRIGGERED
-	// stop parent. Empty when absent.
-	TriggeredOrderID string
 }
 
 // OpenOrderRow is one resting order within an OpenOrdersSnapshot.
@@ -302,7 +292,6 @@ type OpenOrderRow struct {
 	TpslStatus    string
 	CloseReason   string
 	PegOffsetBps  *int32
-	TriggerPrice  string
 }
 
 // OpenOrdersSnapshot is the authoritative view of all open orders for the
@@ -344,43 +333,12 @@ type PositionsSnapshot struct {
 	AsOfTx uint64
 }
 
-// SystemHealthUpdate is a unified component health report.
-type SystemHealthUpdate struct {
-	ComponentID    string
-	State          int32
-	Serving        bool
-	Cause          string
-	UpdatedAtNanos uint64
-	Sequence       uint64
-	SchemaVersion  uint32
-}
-
-// BalanceUpdate is the user's collateral balance from a balance_and_position push.
-type BalanceUpdate struct {
-	Account           string
-	BalanceRaw        uint64
-	Timestamp         uint64
-	Balance           string
-	SignedBalance8dp  int64
-	FreeCollateral8dp uint64
-}
-
 // FundingRateUpdate is one per-symbol funding tick from the public funding_rate channel.
 type FundingRateUpdate struct {
 	SymbolID        int64
 	FundingRate     string
 	Timestamp       uint64
 	LastFundingRate string
-}
-
-// BalanceAndPositionPush is the atomic fill / settlement / liquidation push:
-// the new balance and the full positions snapshot.
-type BalanceAndPositionPush struct {
-	// EventType is why it was sent: "filled", "settlement" or "liquidation".
-	EventType       string
-	ServerTimestamp uint64
-	Balance         *BalanceUpdate
-	Positions       *PositionsSnapshot
 }
 
 // UnknownSequencerPush is emitted by the proto bridge when the sequencer
