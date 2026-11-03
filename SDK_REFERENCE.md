@@ -26,7 +26,7 @@ For the recipient-facing API tutorial, see `bundle/SDK_REFERENCE.md`
 | `sdk/internal/wire`                   | Docs-wire helpers |
 | `sdk/internal/crypto/crypto.go`       | X25519 + AES-GCM primitives used by HPKE |
 | `sdk/internal/session/session.go`     | Post-handshake `CryptoSession` (encrypt/decrypt) |
-| `sdk/internal/identity/identity.go`   | UUID <-> 16-byte wire helpers |
+| `sdk/internal/identity/identity.go`   | 32-byte account <-> base58 |
 | `sdk/internal/transport/transport.go` | WS transport + docs-wire envelope normalisation |
 | `sdk/internal/rest/transport.go`      | HTTP wrapper + `{code, data, message?}` envelope unwrap |
 | `sdk/proto/gdx/{common,edge,sequencer}/v1/*.pb.go` | Generated proto bindings (committed) |
@@ -82,7 +82,7 @@ On a live `OrderUpdate` (`sdk/types.go`), `Price` is the submitted limit, an exa
 
 Current `gdx-core` encrypted wire identity is the authenticated 32-byte Solana
 account. The vendored SDK derives it from the login reply `account` and
-exposes it through `Client.Account()`; UUID accessors are legacy metadata only.
+exposes it through `Client.Account()`. There is no UUID accessor.
 
 ## Reproducibility
 
