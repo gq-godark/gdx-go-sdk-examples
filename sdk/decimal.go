@@ -13,13 +13,6 @@ type InstrumentDecimals struct {
 	QuantityDecimals uint32
 }
 
-// DefaultInstrumentDecimals is used only when instruments have not been
-// loaded yet (unit tests / offline encode). Prefer values from the edge.
-var DefaultInstrumentDecimals = InstrumentDecimals{
-	PriceDecimals:    8,
-	QuantityDecimals: 8,
-}
-
 // NormalizeDecimal validates a non-negative decimal string against an
 // instrument scale, trims trailing fractional zeros, and returns the wire form.
 // Public trading APIs accept only decimal strings; there is no float64 path.

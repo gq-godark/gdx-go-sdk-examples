@@ -62,8 +62,7 @@ baked in for testnet and devnet).
 Set `GODARK_EDGE_URL`, `GODARK_REST_URL`, `GODARK_ACCOUNT`
 (`4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM` on localnet), the API key id
 and private key (for example the `key_id` and `private_key` from
-`/internal/dev/api-keys`), and `GDX_HPKE_STATIC_PUBLIC_KEY`. Legacy
-`GODARK_API_KEY` is only a WebSocket login token. See the commented localnet
+`/internal/dev/api-keys`), and `GDX_HPKE_STATIC_PUBLIC_KEY`. See the commented localnet
 block in `.env.example`. Do not commit filled-in credentials.
 
 The trading examples price BTC orders from the live mark, rounded to the
@@ -93,7 +92,7 @@ string `Price` / `Quantity`, read positions (`GetPositions` or
 `funding_rate`. Unknown channels, including `trades`, error on the subscribe
 waiter. There is no trades channel on `/ws/v1`.
 
-A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. If the place outcome is unknown, query Get Order by that client id before retrying, then cancel the returned venue order id. Disconnect does not cancel resting orders. `SlippageBps` is only for `MARKET` and `STOP_MARKET`. `PEG` is incompatible with post-only.
+A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. If the place outcome is unknown, query Get Order by that client id before retrying, then cancel the returned venue order id. Disconnect does not cancel resting orders. `SlippageBps` is only for `MARKET`. `PEG` is incompatible with post-only.
 
 The `replace gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk => ./sdk` directive in
 `go.mod` resolves the SDK from the vendored copy, so `go build` never has
@@ -170,16 +169,14 @@ tag the next release.
 
 ## Concurrency contract
 
-  - `GodarkClient` serializes trading command sends (one command in flight
-    on the transport). Push-stream channels and callbacks still run
-    alongside that send path.
+  - `GodarkClient` allows several trading commands in flight at once; each
+    reply is matched to its command by correlation id. Push-stream channels
+    and callbacks run alongside the command path.
   - `GodarkRestClient` supports one-shot HPKE place / modify / cancel,
     mass-quote, batch cancel / modify, leverage updates, encrypted open-order /
     position / account snapshots, authenticated order reads,
     and public funding / open-interest / volume / time / instrument reads.
-    The current core requires a browser session for `/auth/me` and does not
-    expose `/shielded-pool/balances/{owner}`; those two routes are not
-    demonstrated as API-key SDK contracts. The current edge also returns 405
+    The current edge returns 405
     for `GET /leverage`; use the encrypted `UpdateLeverage` command. REST
     does not provide private push streams, subscription replay, automatic
     reconnect, or a persistent HPKE session; use `GodarkClient` when those

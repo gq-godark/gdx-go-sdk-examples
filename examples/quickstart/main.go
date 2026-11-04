@@ -9,7 +9,7 @@
 // Prices and sizes are decimal strings only (not float64). The limit is
 // formatted from the live mark (or GDX_LIVE_PRICE / GODARK_E2E_PRICE when
 // set) and rounded to the instrument tick_size from GET /api/v1/instruments.
-// Size is 0.001 (a multiple of the BTC lot size).
+// Size is 0.01 (a multiple of the BTC lot size).
 //
 // Reads credentials from `.env` (or the OS environment):
 //
@@ -44,7 +44,6 @@ const (
 func main() {
 	envloader.LoadDotenv()
 
-	legacyKey := envloader.First("GODARK_API_KEY", "GDX_API_KEY")
 	edge := envloader.First("GODARK_EDGE_URL", "GDX_EDGE_URL")
 
 	cfg := godark.ClientConfig{
@@ -56,21 +55,15 @@ func main() {
 		BaseURL: envloader.HTTPOrigin(edge),
 		Account: cfg.Account,
 	}
-	if legacyKey != "" {
-		cfg.APIKey = legacyKey
-		cfg.UserUUID = envloader.First("GODARK_USER_UUID", "GDX_USER_UUID")
-		restCfg.APIKey = legacyKey
-	} else {
-		apiKeyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
-		privateKey := envloader.PrivateKey()
-		if apiKeyID == "" || privateKey == "" {
-			log.Fatal("Set GODARK_API_KEY_ID and GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH), or legacy GODARK_API_KEY")
-		}
-		cfg.APIKeyID = apiKeyID
-		cfg.PrivateKey = privateKey
-		restCfg.APIKeyID = apiKeyID
-		restCfg.PrivateKey = privateKey
+	apiKeyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
+	privateKey := envloader.PrivateKey()
+	if apiKeyID == "" || privateKey == "" {
+		log.Fatal("Set GODARK_API_KEY_ID and GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH)")
 	}
+	cfg.APIKeyID = apiKeyID
+	cfg.PrivateKey = privateKey
+	restCfg.APIKeyID = apiKeyID
+	restCfg.PrivateKey = privateKey
 
 	ctx := context.Background()
 	mark, tick, err := liveMark(ctx, restCfg, 0)

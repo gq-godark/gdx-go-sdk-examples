@@ -3,8 +3,8 @@
 This package provides the GoDark Go SDK and minimal examples for encrypted
 darkpool trading.
 
-Order types: `MARKET`, `LIMIT`, `PEG`, `STOP_MARKET`, `STOP_LIMIT`.
-`SlippageBps` is valid only on `MARKET` and `STOP_MARKET`. `PEG` cannot be
+Order types: `MARKET`, `LIMIT`, `PEG`.
+`SlippageBps` is valid only on `MARKET`. `PEG` cannot be
 combined with post-only. Prices and sizes are decimal Go strings.
 
 ## Package contents
@@ -20,7 +20,7 @@ combined with post-only. Prices and sizes are decimal Go strings.
 | Item    | Requirement                                                                       |
 |---------|-----------------------------------------------------------------------------------|
 | OS / arch | any platform Go supports (Linux, macOS, Windows; amd64, arm64, …)                |
-| Go      | stable ≥ 1.22 (`https://go.dev/dl/`)                                              |
+| Go      | stable ≥ 1.26 (`https://go.dev/dl/`)                                              |
 | Network | default Go module proxy (`proxy.golang.org`) for third-party deps; `godark` is bundled in `sdk/` |
 
 ## 2) Create testnet credentials
@@ -51,8 +51,7 @@ Optional:
   Localnet: `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`. WebSocket login
   still returns the account; this value is only a fallback there.
 - `GDX_HPKE_STATIC_PUBLIC_KEY` — sequencer HPKE pin. Required on localnet;
-  testnet and devnet pins are baked in. Aliases: `GDX_HPKE_STATIC_PUBKEY`,
-  `GODARK_HPKE_STATIC_PUBLIC_KEY`, `VITE_GDX_HPKE_STATIC_PUBKEY`.
+  testnet and devnet pins are baked in. Also read: `GODARK_HPKE_STATIC_PUBLIC_KEY`.
 
 The OS environment always wins over `.env`.
 
@@ -91,7 +90,7 @@ bundled module:
 // go.mod — your own bot
 module github.com/your-org/your-mm-bot
 
-go 1.22
+go 1.26
 
 require gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk v0.2.0
 
@@ -190,7 +189,7 @@ func main() {
 }
 ```
 
-`SlippageBps` belongs only on `MARKET` and `STOP_MARKET`. Do not set post-only
+`SlippageBps` belongs only on `MARKET`. Do not set post-only
 on a `PEG` order.
 
 See `SDK_REFERENCE.md` for the full client API.

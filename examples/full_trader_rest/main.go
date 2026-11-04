@@ -4,7 +4,7 @@
 // is sealed inside the encrypted place. The sequencer owns the live mapping.
 //
 // The limit is a post-only buy at least 500 below the live mark, rounded to
-// the instrument tick_size from GET /api/v1/instruments, size 0.001.
+// the instrument tick_size from GET /api/v1/instruments, size 0.01.
 // GODARK_EDGE_URL / GDX_EDGE_URL (or the REST URL aliases) select the host.
 // There is no hardcoded mark and no fallback to the public testnet host when
 // an edge URL is set. Each protected request is Ed25519-signed.
@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/examples/internal/envloader"
+	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/examples/internal/tradesafety"
 	godark "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk"
 )
 
@@ -165,7 +166,7 @@ func run(ctx context.Context, client *godark.GodarkRestClient) int {
 		cancelOwn(ctx, client, ack.OrderID, placedAt)
 		return 1
 	}
-	mod, err := client.ModifyOrder(ctx, ack.OrderID, symbol, &newPrice, nil, nil)
+	mod, err := client.ModifyOrder(ctx, ack.OrderID, symbol, &newPrice, nil)
 	if err != nil {
 		envloader.PrintOrderError("ModifyOrder", err)
 		if cerr := cancelOwn(ctx, client, ack.OrderID, placedAt); cerr != nil {
@@ -205,5 +206,13 @@ func cancelOwn(ctx context.Context, client *godark.GodarkRestClient, orderID str
 		return err
 	}
 	fmt.Println("cancelled success=", can.Success, "order_id=", orderID)
-	return nil
+	open, err := client.GetOpenOrders(ctx)
+	if err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(open.Rows))
+	for _, row := range open.Rows {
+		ids = append(ids, row.OrderID)
+	}
+	return tradesafety.RequireAbsent(ids, orderID)
 }

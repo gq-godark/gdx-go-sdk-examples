@@ -28,6 +28,9 @@ type EnvelopeError struct {
 	RequestID string
 }
 
+// maxResponseBytes caps a REST response body read into memory.
+const maxResponseBytes = 16 << 20
+
 func (e *EnvelopeError) Error() string {
 	return fmt.Sprintf("rest envelope error code=%d message=%q", e.Code, e.Message)
 }
@@ -42,6 +45,18 @@ type StatusError struct {
 	Body   string
 	// RetryAfter is the Retry-After delay. Zero when the header is absent.
 	RetryAfter time.Duration
+}
+
+// EdgeCode is the non-zero `code` from the edge's JSON error envelope (for
+// example 1410 or 2003), or 0 when the body carries none.
+func (e *StatusError) EdgeCode() int {
+	var env struct {
+		Code int `json:"code"`
+	}
+	if json.Unmarshal([]byte(e.Body), &env) != nil {
+		return 0
+	}
+	return env.Code
 }
 
 // NotSentError means the HTTP request was not written. A dial failure and a
@@ -128,9 +143,9 @@ func (t *Transport) doJSON(ctx context.Context, method, path string, signer *Sig
 
 // doJSONRaw issues a request and returns the parsed top-level JSON
 // object as-is, WITHOUT unwrapping the docs `{code, data, ...}`
-// envelope. Use this only for endpoints that intentionally return their
-// payload at the response root (e.g. legacy / non-docs APIs like
-// shielded-pool, auth/me). Status >= 400 still surfaces as an error.
+// envelope. Use this only for endpoints that return their payload at the
+// response root (the public market-data reads). Status >= 400 still
+// surfaces as an error.
 func (t *Transport) doJSONRaw(ctx context.Context, method, path string, signer *Signer, body any, query url.Values) (map[string]any, error) {
 	v, err := t.doJSONValue(ctx, method, path, signer, body, query)
 	if err != nil {
@@ -189,9 +204,12 @@ func (t *Transport) doJSONValue(ctx context.Context, method, path string, signer
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if len(respBody) > maxResponseBytes {
+		return nil, fmt.Errorf("read response: body exceeds %d bytes", maxResponseBytes)
 	}
 	if resp.StatusCode >= 400 {
 		se := &StatusError{
@@ -275,23 +293,6 @@ func (t *Transport) TimePublic(ctx context.Context) (map[string]any, error) {
 	return t.doJSON(ctx, http.MethodGet, "/api/v1/time", nil, nil, nil)
 }
 
-// PostOrdersEncrypted issues `POST /api/v1/orders` with an already-encrypted
-// body. The header + ciphertext layout is constructed by the SDK.
-func (t *Transport) PostOrdersEncrypted(ctx context.Context, signer *Signer, body map[string]any) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodPost, "/api/v1/orders", signer, body, nil)
-}
-
-// GetLeverage issues `GET /api/v1/leverage`.
-func (t *Transport) GetLeverage(ctx context.Context, signer *Signer) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodGet, "/api/v1/leverage", signer, nil, nil)
-}
-
-// PostLeverageEncrypted issues `POST /api/v1/leverage` with an already-
-// encrypted update-leverage body.
-func (t *Transport) PostLeverageEncrypted(ctx context.Context, signer *Signer, body map[string]any) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodPost, "/api/v1/leverage", signer, body, nil)
-}
-
 // PostEncrypted issues an authenticated encrypted POST to an arbitrary
 // `/api/v1/...` path (e.g. openOrders snapshot RPCs, massQuote).
 func (t *Transport) PostEncrypted(ctx context.Context, signer *Signer, path string, body map[string]any) (map[string]any, error) {
@@ -299,44 +300,6 @@ func (t *Transport) PostEncrypted(ctx context.Context, signer *Signer, path stri
 		path = "/" + path
 	}
 	return t.doJSON(ctx, http.MethodPost, path, signer, body, nil)
-}
-
-// DeleteOrderEncrypted issues `DELETE /api/v1/orders/{order_id}` with an
-// encrypted body.
-func (t *Transport) DeleteOrderEncrypted(ctx context.Context, signer *Signer, orderID string, body map[string]any) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodDelete, "/api/v1/orders/"+url.PathEscape(orderID), signer, body, nil)
-}
-
-// PatchOrderEncrypted issues `PATCH /api/v1/orders/{order_id}` with an
-// encrypted modify body.
-func (t *Transport) PatchOrderEncrypted(ctx context.Context, signer *Signer, orderID string, body map[string]any) (map[string]any, error) {
-	return t.doJSON(ctx, http.MethodPatch, "/api/v1/orders/"+url.PathEscape(orderID), signer, body, nil)
-}
-
-// GetShieldedPoolBalances issues
-// `GET /api/v1/shielded-pool/balances/{owner}`. `owner` is the user's
-// Solana base58 wallet pubkey (the same value `GetMe` returns as
-// `wallet_address`). The edge returns its payload at the JSON root
-// (no docs envelope), with all u64 raw amounts decimal-encoded as
-// strings:
-//
-//	{
-//	  "walletUsdtRaw":        "12345",
-//	  "walletUsdtUi":          12.345,
-//	  "pendingDepositsRaw":   "1000",
-//	  "shieldedBalanceRaw":   "5000"
-//	}
-//
-// Note: hitting this endpoint also nudges the edge's BalanceWatchService
-// to start streaming shielded-balance pushes for (user, owner).
-func (t *Transport) GetShieldedPoolBalances(ctx context.Context, signer *Signer, owner string) (map[string]any, error) {
-	return t.doJSONRaw(ctx, http.MethodGet, "/api/v1/shielded-pool/balances/"+url.PathEscape(owner), signer, nil, nil)
-}
-
-// GetAuthMe issues `GET /api/v1/auth/me` and returns the authenticated
-// user's profile (raw JSON root, snake_case keys -- not envelope-wrapped).
-func (t *Transport) GetAuthMe(ctx context.Context, signer *Signer) (map[string]any, error) {
-	return t.doJSONRaw(ctx, http.MethodGet, "/api/v1/auth/me", signer, nil, nil)
 }
 
 func asObjectSlice(v any, path string) ([]map[string]any, error) {
@@ -383,6 +346,23 @@ func (t *Transport) GetOpenInterest(ctx context.Context) ([]map[string]any, erro
 		return nil, err
 	}
 	return asObjectSlice(v, path)
+}
+
+// GetHistoryRecords calls signed `GET /api/v1/history/records`.
+// The body is `{records, next_cursor}`, not a `{code, data}` envelope.
+func (t *Transport) GetHistoryRecords(ctx context.Context, signer *Signer, kind string, limit int, cursor string) (map[string]any, error) {
+	if kind == "" {
+		kind = "order"
+	}
+	q := url.Values{}
+	q.Set("kind", kind)
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	return t.doJSONRaw(ctx, http.MethodGet, "/api/v1/history/records", signer, nil, q)
 }
 
 // GetVolume issues `GET /api/v1/market-data/volume` (public, raw object).

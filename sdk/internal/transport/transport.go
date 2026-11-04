@@ -3,11 +3,11 @@
 // It handles:
 //
 //   - The docs-wire envelope (`{id, op, args}` out; `{id, op, code, data?,
-//     message?}` in) and its translation to the legacy `{type, event, ...}`
+//     message?}` in) and its translation to the internal `{type, event, ...}`
 //     shape the client uses internally.
 //   - Authentication (login op -> auth_result frame).
 //   - HPKE setup relay (binary HpkeSetup -> HpkeSetupReply).
-//   - Command serialization (one in flight at a time) with timeout.
+//   - Command sends in nonce order; replies matched by correlation id.
 //   - Subscribe / unsubscribe ack collation.
 //   - Heartbeat + staleness detection.
 //   - Push frame dispatch to handler callbacks set by client.go.
@@ -59,10 +59,6 @@ type Config struct {
 	MissedHeartbeatLimit int
 	// CommandTimeout: max wait for a command ack. Default 30s.
 	CommandTimeout time.Duration
-	// LegacyWire selects the legacy `{type, data}` wire envelope. The default
-	// (zero value, false) uses the docs envelope `{id, op, args}` which is
-	// what every gdx-edge deployment after `v0.x` speaks.
-	LegacyWire bool
 }
 
 func (c *Config) applyDefaults() {
@@ -83,9 +79,6 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-// useDocsWire is the boolean view the rest of the transport uses internally.
-func (c *Config) useDocsWire() bool { return !c.LegacyWire }
-
 // Message is the normalized inbound message envelope handled by the client.
 type Message = map[string]any
 
@@ -101,20 +94,23 @@ var (
 
 // Handlers are the callbacks the client registers for unsolicited frames.
 type Handlers struct {
-	OnAuthResult         func(Message)
-	OnSessionEstablished func(Message)
-	OnRekeyRequired      func(Message)
-	OnEncryptedPush      func(Message)
-	OnPublicMessage      func(Message)
-	OnStale              func(reason string)
-	OnDisconnect         func()
+	OnAuthResult func(Message)
+	// OnSessionInvalidated: the edge dropped this connection's HPKE session
+	// (its sequencer link moved). Set up a new session.
+	OnSessionInvalidated func(Message)
+	// OnHandlerError: a handler panicked on one frame; the frame is dropped
+	// and the receive loop goes on.
+	OnHandlerError  func(error)
+	OnEncryptedPush func(Message)
+	OnPublicMessage func(Message)
+	OnStale         func(reason string)
+	OnDisconnect    func()
 }
 
 // Transport is one live WebSocket session with gdx-edge.
 type Transport struct {
 	url     string
 	config  Config
-	use     bool // docs-wire shorthand
 	handler Handlers
 
 	// connection state
@@ -170,7 +166,6 @@ func New(targetURL string, config Config, handlers Handlers) *Transport {
 	return &Transport{
 		url:      targetURL,
 		config:   config,
-		use:      config.useDocsWire(),
 		handler:  handlers,
 		byCorr:   make(map[string]chan Message),
 		byWireID: make(map[string]chan Message),
@@ -182,11 +177,6 @@ func (t *Transport) IsConnected() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.connected && t.conn != nil
-}
-
-// UseDocsWire reports the current wire envelope mode.
-func (t *Transport) UseDocsWire() bool {
-	return t.use
 }
 
 func newWireID() string {
@@ -502,11 +492,9 @@ func (t *Transport) SendSubscribe(ctx context.Context, channels []string, op str
 	}
 
 	payload := map[string]any{
+		"id":   newWireID(),
 		"op":   op,
 		"args": args,
-	}
-	if t.use {
-		payload["id"] = newWireID()
 	}
 	if err := t.SendJSON(ctx, payload); err != nil {
 		return err
@@ -528,25 +516,18 @@ func (t *Transport) SendSubscribe(ctx context.Context, channels []string, op str
 	}
 }
 
-// Authenticate sends the login op and waits for the auth_result frame. Returns
-// the parsed auth_result Message (with `account`, `session_id`, etc.).
-func (t *Transport) Authenticate(ctx context.Context, apiKey string) (Message, error) {
-	return t.authenticatePayload(ctx, t.loginPayload(map[string]any{"token": apiKey}))
-}
-
+// AuthenticateSigned sends the Ed25519-signed login op and waits for the
+// auth_result frame (with `account`, `session_id`, etc.).
 func (t *Transport) AuthenticateSigned(ctx context.Context, apiKey string, timestampMs int64, signature string) (Message, error) {
-	return t.authenticatePayload(ctx, t.loginPayload(map[string]any{
-		"api_key":   apiKey,
-		"timestamp": timestampMs,
-		"signature": signature,
-	}))
-}
-
-func (t *Transport) loginPayload(args map[string]any) any {
-	if t.use {
-		return map[string]any{"id": newWireID(), "op": "login", "args": args}
-	}
-	return map[string]any{"type": "auth", "data": args}
+	return t.authenticatePayload(ctx, map[string]any{
+		"id": newWireID(),
+		"op": "login",
+		"args": map[string]any{
+			"api_key":   apiKey,
+			"timestamp": timestampMs,
+			"signature": signature,
+		},
+	})
 }
 
 func (t *Transport) authenticatePayload(ctx context.Context, payload any) (Message, error) {
@@ -601,21 +582,15 @@ func (t *Transport) ResolveCommand(msg Message) bool {
 // only completes the waiter with that id: a late reply for another command
 // is dropped. Callers must hold pendingMu.
 func (t *Transport) resolveLocked(msg Message) bool {
-	rawCorr := msg["correlation_id"]
+	rawCorr, hasCorr := msg["correlation_id"]
 	corr := correlationKey(rawCorr)
+	if hasCorr && rawCorr != nil && corr == "" {
+		return false
+	}
 	if corr != "" {
 		if ch, ok := t.byCorr[corr]; ok {
 			t.deliverLocked(ch, msg)
 			return true
-		}
-		// float64 JSON numbers cannot hold 128 bits; match on the rounded value.
-		if f, ok := rawCorr.(float64); ok {
-			for key, ch := range t.byCorr {
-				if correlationKeyAsFloat(key) == f {
-					t.deliverLocked(ch, msg)
-					return true
-				}
-			}
 		}
 	}
 	if wireID, _ := msg["wire_id"].(string); wireID != "" {
@@ -648,15 +623,6 @@ func (t *Transport) deliverLocked(ch chan Message, msg Message) {
 	}
 }
 
-func correlationKeyAsFloat(key string) float64 {
-	n, ok := new(big.Int).SetString(key, 16)
-	if !ok {
-		return -1
-	}
-	f, _ := new(big.Float).SetInt(n).Float64()
-	return f
-}
-
 // forgetLocked removes ch from both keyed waiter maps. Callers hold pendingMu.
 func (t *Transport) forgetLocked(ch chan Message) {
 	for k, v := range t.byCorr {
@@ -671,55 +637,30 @@ func (t *Transport) forgetLocked(ch chan Message) {
 	}
 }
 
-// correlationKey normalizes a wire correlation id to a canonical lowercase-hex
-// key over the underlying 16 bytes. The request header stamps the id as hex
-// while edge responses return it as a decimal integer string, so both encodings
-// must map to the same key (matching the Java SDK's normalizeCorrelationKey).
+// correlationKey maps a reply's correlation id to the 32-hex routing key used
+// by SendBinaryCommand. The edge sends the u128 as a decimal string; any other
+// form is refused (empty key).
 func correlationKey(v any) string {
-	var s string
-	switch value := v.(type) {
-	case string:
-		s = value
-	case json.Number:
-		s = value.String()
-	case float64:
-		s = big.NewFloat(value).Text('f', 0)
-	case uint64:
-		s = fmt.Sprintf("%d", value)
-	case int64:
-		s = fmt.Sprintf("%d", value)
-	case int:
-		s = fmt.Sprintf("%d", value)
-	default:
+	s, ok := v.(string)
+	if !ok || s == "" || !isAllDigits(s) {
 		return ""
 	}
-	return correlationKeyFromString(s)
-}
-
-func correlationKeyFromString(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	var n *big.Int
-	var ok bool
-	switch {
-	case isAllDigits(s):
-		n, ok = new(big.Int).SetString(s, 10)
-	case len(s) == 32 && isHex(s):
-		n, ok = new(big.Int).SetString(s, 16)
-	default:
-		// Unknown format: fall back to a lowercased passthrough so at least
-		// identical encodings still match.
-		return strings.ToLower(s)
-	}
+	n, ok := new(big.Int).SetString(s, 10)
 	if !ok || n.Sign() <= 0 || n.BitLen() > 128 {
-		return strings.ToLower(s)
+		return ""
 	}
 	raw := n.Bytes()
 	out := make([]byte, 16)
 	copy(out[16-len(raw):], raw)
 	return hex.EncodeToString(out)
+}
+
+// correlationKeyFromString reads the 32-hex id the SDK stamps in a request header.
+func correlationKeyFromString(s string) string {
+	if len(s) != 32 || !isHex(s) {
+		return ""
+	}
+	return strings.ToLower(s)
 }
 
 func isAllDigits(s string) bool {
@@ -741,10 +682,10 @@ func isHex(s string) bool {
 }
 
 // FailInFlightCommands fails command waiters and leaves the socket open.
-// Rekey uses this so a place that was already written becomes an unknown
-// outcome and runs one Get Order after the new session is up.
+// HPKE re-setup uses this so a place that was already written becomes an
+// unknown outcome and runs one Get Order after the new session is up.
 func (t *Transport) FailInFlightCommands() {
-	t.rejectPending(errors.New("rekey invalidated in-flight command"))
+	t.rejectPending(errors.New("HPKE session invalidated in-flight command"))
 }
 
 // rejectPending fails any in-flight command/subscribe waiter with err.
@@ -837,7 +778,7 @@ func (t *Transport) recvLoop(ctx context.Context, conn *websocket.Conn, cancel c
 		t.noteInbound()
 
 		if websocket.MessageType(typ) == websocket.MessageBinary {
-			t.dispatchBinary(raw)
+			t.isolated(func() { t.dispatchBinary(raw) })
 			continue
 		}
 
@@ -849,8 +790,19 @@ func (t *Transport) recvLoop(ctx context.Context, conn *websocket.Conn, cancel c
 			t.replyPong(ctx, conn, msg["id"])
 			continue
 		}
-		t.dispatch(normalizeInboundMessage(msg))
+		t.isolated(func() { t.dispatch(normalizeInboundMessage(msg)) })
 	}
+}
+
+// isolated runs one frame's handler; a panic is reported and never ends the
+// receive loop.
+func (t *Transport) isolated(fn func()) {
+	defer func() {
+		if r := recover(); r != nil && t.handler.OnHandlerError != nil {
+			t.handler.OnHandlerError(fmt.Errorf("frame handler panicked: %v", r))
+		}
+	}()
+	fn()
 }
 
 // replyPong answers an edge `{"id":..,"op":"ping"}` with `{"op":"pong","id":..}`.
@@ -883,19 +835,7 @@ func (t *Transport) dispatchBinary(raw []byte) {
 			"conn_id":     reply.GetConnId(),
 			"established": reply.GetEstablished(),
 		}
-		t.sessionMu.Lock()
-		ch := t.pendingSession
-		t.sessionMu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- msg:
-			default:
-			}
-			return
-		}
-		if t.handler.OnSessionEstablished != nil {
-			t.handler.OnSessionEstablished(msg)
-		}
+		t.deliverHpkeSetupReply(msg)
 	case wire.DecodedEncryptedPush:
 		if decoded.EncryptedPush == nil {
 			return
@@ -910,6 +850,20 @@ func (t *Transport) dispatchBinary(raw []byte) {
 	}
 }
 
+// deliverHpkeSetupReply completes the SendHpkeSetup waiter.
+func (t *Transport) deliverHpkeSetupReply(msg Message) {
+	t.sessionMu.Lock()
+	ch := t.pendingSession
+	t.sessionMu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- msg:
+	default:
+	}
+}
+
 // dispatch routes a normalized inbound message to the appropriate handler.
 func (t *Transport) dispatch(msg Message) {
 	msgType, _ := msg["type"].(string)
@@ -919,28 +873,19 @@ func (t *Transport) dispatch(msg Message) {
 	case "pong":
 		return
 	case "auth_result":
-		if t.handler.OnAuthResult != nil {
-			t.handler.OnAuthResult(msg)
+		t.mu.Lock()
+		onAuth := t.handler.OnAuthResult
+		t.mu.Unlock()
+		if onAuth != nil {
+			onAuth(msg)
 		}
 		return
-	case "session_established":
-		if t.handler.OnSessionEstablished != nil {
-			t.handler.OnSessionEstablished(msg)
-		}
+	case "hpke_setup_reply", "encrypted_push":
+		// Only valid as a binary TradingWsBinaryFrame.
 		return
-	case "hpke_setup_reply":
-		if t.handler.OnSessionEstablished != nil {
-			t.handler.OnSessionEstablished(msg)
-		}
-		return
-	case "rekey_required":
-		if t.handler.OnRekeyRequired != nil {
-			t.handler.OnRekeyRequired(msg)
-		}
-		return
-	case "encrypted_push":
-		if t.handler.OnEncryptedPush != nil {
-			t.handler.OnEncryptedPush(msg)
+	case "session_invalidated":
+		if t.handler.OnSessionInvalidated != nil {
+			t.handler.OnSessionInvalidated(msg)
 		}
 		return
 	case "ack":
@@ -1092,15 +1037,10 @@ func (t *Transport) heartbeatLoop(ctx context.Context, conn *websocket.Conn) {
 			t.inboundSinceLastHeartbeat = false
 			t.livenessMu.Unlock()
 
-			var payload any
-			if t.use {
-				payload = map[string]any{
-					"id":   newWireID(),
-					"op":   "ping",
-					"args": map[string]any{},
-				}
-			} else {
-				payload = map[string]any{"type": "ping"}
+			payload := map[string]any{
+				"id":   newWireID(),
+				"op":   "ping",
+				"args": map[string]any{},
 			}
 
 			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1203,8 +1143,7 @@ func normalizeInboundMessage(msg Message) Message {
 				"success": true,
 			}
 			for _, k := range []string{
-				"account", "user_uuid", "account_id", "session_id",
-				"token_expires_at", "conn_id",
+				"account", "account_id", "session_id", "conn_id",
 			} {
 				if v, ok := data[k]; ok {
 					out[k] = v
@@ -1214,26 +1153,13 @@ func normalizeInboundMessage(msg Message) Message {
 		}
 		return Message{"type": "auth_result", "success": false, "error": "invalid auth response"}
 
-	case op == "hpke.setup" || op == "hpke_setup":
-		if code != 0 {
-			errText := message
-			if errText == "" {
-				errText = "HPKE setup failed"
-			}
-			return Message{"type": "error", "message": errText}
+	case op == "hpke.setup" && code != 0:
+		// A failed setup is a JSON reply; a successful one is a binary frame.
+		errText := message
+		if errText == "" {
+			errText = "HPKE setup failed"
 		}
-		if data == nil {
-			return Message{"type": "error", "message": "invalid HPKE setup response"}
-		}
-		return Message{
-			"type":        "hpke_setup_reply",
-			"conn_id":     data["conn_id"],
-			"message":     data["message"],
-			"established": data["established"],
-		}
-
-	case op == "session.setup" || op == "session_setup":
-		return Message{"type": "error", "message": "session.setup is not supported (HPKE WebSocket required)"}
+		return Message{"type": "error", "message": errText}
 
 	case op == "subscribe" || op == "unsubscribe":
 		if code != 0 {
@@ -1248,6 +1174,9 @@ func normalizeInboundMessage(msg Message) Message {
 			return Message{"event": "error", "message": errText, "channel": ch}
 		}
 		if data != nil {
+			if typ, _ := data["type"].(string); typ != "" {
+				return Message(data)
+			}
 			if ch, hasCh := data["channel"]; hasCh {
 				return Message{"event": op, "channel": ch}
 			}
@@ -1264,16 +1193,14 @@ func normalizeInboundMessage(msg Message) Message {
 		}
 		return Message{"type": "ack", "success": true}
 
-	case op == "order.place" || op == "order.cancel" || op == "order.modify" ||
-		op == "order.mass_quote" || op == "order.batch_cancel" || op == "order.batch_modify" ||
-		op == "order.encrypted":
+	case op == "order.encrypted":
 		// Edge replies to a binary encrypted order echo op order.encrypted
 		// with id = the decimal header correlation id.
 		var corr any
 		if data != nil {
 			corr = data["correlation_id"]
 		}
-		if corr == nil && op == "order.encrypted" && wireID != "" && isAllDigits(wireID) {
+		if corr == nil && wireID != "" && isAllDigits(wireID) {
 			corr = wireID
 		}
 		if code != 0 {
@@ -1287,10 +1214,12 @@ func normalizeInboundMessage(msg Message) Message {
 			if corr != nil {
 				out["correlation_id"] = corr
 			}
-			if ec := stringFromAny(msg["error_code"]); ec != "" {
-				out["error_code"] = ec
+			// An edge refusal carries a numeric WS admit code at the top
+			// level; a sequencer reject carries its symbolic bucket in data.
+			if ec, ok := msg["error_code"].(float64); ok {
+				out["error_code"] = strconv.FormatInt(int64(ec), 10)
 			} else if data != nil {
-				if ec := stringFromAny(data["error_code"]); ec != "" {
+				if ec, ok := data["error_code"].(string); ok && ec != "" {
 					out["error_code"] = ec
 				}
 			}
@@ -1299,68 +1228,26 @@ func normalizeInboundMessage(msg Message) Message {
 		if data == nil {
 			return Message{"type": "error", "message": "invalid order response", "wire_id": wireID}
 		}
-		// If the server responded with an encrypted ack, surface it as an
-		// encrypted_push frame the client will decrypt.
-		if mt, _ := data["message_type"].(string); mt != "" {
-			ciphertext := stringFromAny(data["ciphertext"])
-			if ciphertext == "" {
-				ciphertext = stringFromAny(data["encrypted_body"])
-			}
-			if ciphertext != "" {
-				return Message{
-					"type":           "encrypted_push",
-					"message_type":   mt,
-					"encrypted_body": ciphertext,
-					"nonce":          data["nonce"],
-					"fencing_epoch":  data["fencing_epoch"],
-					"correlation_id": data["correlation_id"],
-					"session_seq":    data["session_seq"],
-					"wire_id":        wireID,
-				}
-			}
-		}
-		out := Message{"type": "ack", "wire_id": wireID}
+		// A cleartext reply only ever refuses a command; a missing flag is not a success.
+		out := Message{"type": "ack", "wire_id": wireID, "success": false}
 		for _, k := range []string{"success", "order_id", "sequence", "error", "error_code", "correlation_id"} {
 			if v, ok := data[k]; ok {
 				out[k] = v
 			}
 		}
-		if _, has := out["success"]; !has {
-			out["success"] = true
-		}
 		return out
 	}
 
 	if data != nil {
-		if ev, _ := data["event"].(string); ev == "rekey_required" {
-			return Message{"type": "rekey_required", "session_id": data["session_id"]}
-		}
-
-		mt, _ := data["message_type"].(string)
-		if mt != "" {
-			ciphertext := stringFromAny(data["ciphertext"])
-			if ciphertext == "" {
-				ciphertext = stringFromAny(data["encrypted_body"])
-			}
-			if ciphertext != "" {
-				return Message{
-					"type":           "encrypted_push",
-					"message_type":   mt,
-					"encrypted_body": ciphertext,
-					"nonce":          data["nonce"],
-					"fencing_epoch":  data["fencing_epoch"],
-					"correlation_id": data["correlation_id"],
-					"session_seq":    data["session_seq"],
-				}
-			}
+		if ev, _ := data["event"].(string); ev == "session_invalidated" {
+			return Message{"type": "session_invalidated"}
 		}
 	}
 
 	return msg
 }
 
-// retryAfterFromData reads a login rate-limit delay. retry_after_ms is
-// milliseconds. Retry-After and retry_after are seconds, matching the HTTP header.
+// retryAfterFromData reads the login rate-limit delay from data.retry_after_ms.
 func retryAfterFromData(data map[string]any) (time.Duration, bool) {
 	if data == nil {
 		return 0, false
@@ -1370,25 +1257,6 @@ func retryAfterFromData(data map[string]any) (time.Duration, bool) {
 			n = 0
 		}
 		return time.Duration(n) * time.Millisecond, true
-	}
-	for _, key := range []string{"Retry-After", "retry_after"} {
-		if n, ok := jsonNumber(data[key]); ok {
-			if n < 0 {
-				n = 0
-			}
-			return time.Duration(n) * time.Second, true
-		}
-		if s, ok := data[key].(string); ok {
-			s = strings.TrimSpace(s)
-			if s == "" {
-				continue
-			}
-			n, err := strconv.Atoi(s)
-			if err != nil || n < 0 {
-				continue
-			}
-			return time.Duration(n) * time.Second, true
-		}
 	}
 	return 0, false
 }

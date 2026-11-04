@@ -15,7 +15,7 @@ For the recipient-facing API tutorial, see `bundle/SDK_REFERENCE.md`
 | `sdk/client.go`                       | `GodarkClient`, `ClientConfig`, `TransportConfig` |
 | `sdk/rest_client.go`                  | `GodarkRestClient`, `RestClientConfig` (one-shot HPKE REST; a client order id is sealed in the place, as on WebSocket) |
 | `sdk/market_data.go`                  | `MarketDataClient`, `MarketDataConfig`, `MarketDataMessage` |
-| `sdk/types.go`                        | `OrderAck`, `OrderUpdate`, `PositionUpdate`, etc. |
+| `sdk/types.go`                        | `OrderAck`, `OrderUpdate`, `PositionsSnapshot`, etc. |
 | `sdk/enums.go`                        | `Side`, `OrderType`, `OrderStatus`, `TimeInForce`, etc. |
 | `sdk/errors.go`                       | `AuthenticationError`, `SessionError`, `OrderError`, `ConnectionError`, `EncryptionError`, `TimeoutError`, `OrderNotFoundError`, `UnknownOutcomeError`, `PlaceMayRetry` |
 | `sdk/order_recovery.go`               | Client order id rule, place-outcome classifier (HTTP 408 / 5xx, transport, timeout), Get Order recovery, cancel-by-client-id refusal |
@@ -26,7 +26,7 @@ For the recipient-facing API tutorial, see `bundle/SDK_REFERENCE.md`
 | `sdk/internal/wire`                   | Docs-wire helpers |
 | `sdk/internal/crypto/crypto.go`       | X25519 + AES-GCM primitives used by HPKE |
 | `sdk/internal/session/session.go`     | Post-handshake `CryptoSession` (encrypt/decrypt) |
-| `sdk/internal/identity/identity.go`   | UUID <-> 16-byte wire helpers |
+| `sdk/internal/identity/identity.go`   | 32-byte account <-> base58 |
 | `sdk/internal/transport/transport.go` | WS transport + docs-wire envelope normalisation |
 | `sdk/internal/rest/transport.go`      | HTTP wrapper + `{code, data, message?}` envelope unwrap |
 | `sdk/proto/gdx/{common,edge,sequencer}/v1/*.pb.go` | Generated proto bindings (committed) |
@@ -52,9 +52,8 @@ above is enumerated in `bundle/SDK_REFERENCE.md`.
   - **Crypto**: after login the client runs HPKE setup. Pin the sequencer
     static key via `ClientConfig.HpkeStaticPublicKeyHex` or
     `GDX_HPKE_STATIC_PUBLIC_KEY`. Order bodies use bound AES-GCM
-    (`SHA256(OrderHeader) || plaintext`). The legacy ECDH `session.setup`
-    handshake is retired. REST trading is one-shot HPKE and does not keep a
-    session.
+    (`SHA256(OrderHeader) || plaintext`). REST trading is one-shot HPKE and
+    does not keep a session.
 
 ## Examples mapping
 
@@ -67,23 +66,23 @@ Both examples share `examples/internal/envloader/envloader.go` for `.env`
 loading and `OrderError` pretty-printing.
 
 `PlaceOrderRequest.Options` (`PlaceOrderOptions`) includes `ReduceOnly`, `PostOnly`,
-`StpMode`, `PegOffsetBps`, `TriggerPrice`, `TakeProfitPrice`, `StopLossPrice`,
+`StpMode`, `PegOffsetBps`, `TakeProfitPrice`, `StopLossPrice`,
 `SlippageBps`, and `QuoteNotional`. Prices and sizes on place/modify/mass-quote/
 batch-modify/TP-SL (including `QuoteNotional`, min fill, and trigger) are
 **decimal `string` / `*string` only** — `float64` / int fields and
 `FormatDecimal` are not part of the public trading API. Pass literals such as
 `"100.5"` / `"0.001"`, or format locally with `strconv` / `math/big` /
 shopspring/decimal; `NormalizeDecimal` validates against instrument
-`price_decimals` / `quantity_decimals`. `SlippageBps` is only for `MARKET`
-and `STOP_MARKET`; omit it (nil) to use the venue max walk cap. `PEG` is
+`price_decimals` / `quantity_decimals`. `SlippageBps` is only for `MARKET`;
+omit it (nil) to use the venue max walk cap. `PEG` is
 incompatible with post-only. A bot-generated `ClientOrderID` is sealed inside the encrypted place. The sequencer owns the live mapping. There is no `POST /orders/_register_coid`. Query by that id before retrying an unknown place, then cancel the venue order id. Disconnect does not cancel resting orders.
 See `bundle/SDK_REFERENCE.md` for recipient-facing trading-command examples.
 
 On a live `OrderUpdate` (`sdk/types.go`), `Price` is the submitted limit, an exact decimal string. `AvgFillPrice` is the cumulative execution VWAP, also an exact decimal string. `AvgFillPrice`, `TradingFee`, and `RealizedPnl` are empty strings when the proto field is absent. `AvgFillPrice` is empty before any fill and is not the submitted limit in `Price`; do not substitute `Price` when it is empty. A negative `TradingFee` is a maker rebate; keep the signed decimal as received. `RealizedPnl` is set on closing or terminal fills and stays empty when the fill did not realize PnL.
 
 Current `gdx-core` encrypted wire identity is the authenticated 32-byte Solana
-account. The vendored SDK derives it from `auth_result.account` / JWT `sub` and
-exposes it through `Client.Account()`; UUID accessors are legacy metadata only.
+account. The vendored SDK derives it from the login reply `account` and
+exposes it through `Client.Account()`. There is no UUID accessor.
 
 ## Reproducibility
 
@@ -122,7 +121,7 @@ The PR is annotated with a checklist: review the descriptor diff under
 ## Private-order contract
 
 The client order id rule, the 24-hour lock, the REJECTED row with order id
-`0`, TRIGGERED stop parents, place recovery (HTTP 408 / 500 / 502 / 503 / 504,
+`0`, place recovery (HTTP 408 / 500 / 502 / 503 / 504,
 transport errors, and timeouts are an unknown outcome), and
 cancel-by-client-id are documented in `bundle/SDK_REFERENCE.md`
 ("Client order ids and place recovery") and in the upstream SDK README.

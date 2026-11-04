@@ -19,7 +19,7 @@ keep in your own repository):
 // go.mod
 module github.com/your-org/your-mm-bot
 
-go 1.22
+go 1.26
 
 require gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk v0.2.0
 
@@ -103,14 +103,13 @@ persistent HPKE session. Use `GodarkClient` for live private updates and
 subscription replay. REST does not receive the account from the edge, so
 `Account` / `GODARK_ACCOUNT` is required (localnet
 `4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM`). WebSocket login still
-returns the account in `auth_result`. `UserUUID` remains compatibility
-metadata and is not used for encrypted request identity.
+returns the account in `auth_result`.
 
 ### Public market-data feed -- `MarketDataClient`
 
 Hosted market data defaults to `/ws/v1`. Public channels there are `volume`,
 `open_interest`, and `funding_rate`. There is no `trades` channel on
-`/ws/v1`. `SubscribeOrderbook` is rejected on that path. An unknown channel
+`/ws/v1` and no order book (GoDark is a darkpool). An unknown channel
 fails the subscribe call immediately.
 
 ```go
@@ -151,7 +150,7 @@ cancelAck, err := client.CancelOrder(ctx, ack.OrderID, "BTC-USDC-PERP")
 
 // newPrice stays a post-only limit at least 500 from the live mark.
 modAck, err := client.ModifyOrder(ctx, ack.OrderID, "BTC-USDC-PERP",
-    &newPrice, /*newQuantity*/ nil, /*newTriggerPrice*/ nil)
+    &newPrice, /*newQuantity*/ nil)
 ```
 
 **Rule:** prices and sizes on place/modify/mass-quote/batch-modify/TP-SL
@@ -159,9 +158,9 @@ modAck, err := client.ModifyOrder(ctx, ack.OrderID, "BTC-USDC-PERP",
 `*string` only — not `float64` / int. Pass literals (`"0.001"`) or
 format locally; the SDK has no float→string helper on the trading path.
 `PlaceOrderRequest.Options` (`PlaceOrderOptions`) includes `ReduceOnly`,
-`PostOnly`, `StpMode`, `PegOffsetBps`, `TriggerPrice`, `TakeProfitPrice`,
+`PostOnly`, `StpMode`, `PegOffsetBps`, `TakeProfitPrice`,
 `StopLossPrice`, `SlippageBps`, and `QuoteNotional`. `SlippageBps` is accepted
-only on `MARKET` and `STOP_MARKET`. Omit it (nil) to use the venue max walk
+only on `MARKET`. Omit it (nil) to use the venue max walk
 cap. `PEG` (`PegOffsetBps`) is incompatible with post-only. Set
 `ClientOrderID` on the encrypted place. The sequencer owns the live mapping. Query by that id before retrying an unknown place, then cancel the venue order id.
 
@@ -179,10 +178,8 @@ localnet ticks are BTC 0.5, ETH 0.05, SOL 0.01). Instrument `status` can be
   - An admission reject does not lock the id. `GetOrderByClientID` returns
     a row with `OrderID` `"0"`, status `REJECTED`, and `RejectReasonCode`
     until a new place reuses the id.
-  - A fired stop updates the parent to `TRIGGERED`; `TriggeredOrderID` is
-    the child venue id.
   - `CancelOrderByClientID` cancels on the row's symbol and refuses a
-    FILLED, CANCELLED, REJECTED, or TRIGGERED row (`ORDER_NOT_CANCELLABLE`).
+    FILLED, CANCELLED, or REJECTED row (`ORDER_NOT_CANCELLABLE`).
   - A place that times out, gets HTTP 408 / 500 / 502 / 503 / 504, or
     loses the connection has an unknown outcome. With a client id, the SDK
     runs Get Order by that id on a fresh deadline: a row is the place
@@ -207,13 +204,10 @@ for upd := range client.OrderUpdates() {
     fmt.Printf("status=%s price=%s filled=%s\n", upd.Status, upd.Price, upd.FilledQty)
 }
 
-client.OnPositionUpdate(func(p *godark.PositionUpdate) { ... })
 client.OnPositionsSnapshot(func(s *godark.PositionsSnapshot) { ... })
-client.OnSystemHealth(func(h *godark.SystemHealthUpdate) { ... })
-client.OnBalanceUpdate(func(b *godark.BalanceUpdate) { ... })
-client.OnMarginAlert(func(a *godark.MarginAlert) { ... })
+client.OnPositionsSnapshot(func(s *godark.PositionsSnapshot) { ... })
+client.OnAccountSummary(func(a *godark.AccountSummaryUpdate) { ... })
 client.OnFundingRateUpdate(func(f *godark.FundingRateUpdate) { ... })
-client.OnSettlementUpdate(func(s *godark.SettlementUpdate) { ... })
 
 client.OnError(func(err error)          { ... }) // non-fatal session errors
 client.OnDisconnect(func()              { ... }) // WS closed (any reason)
@@ -261,7 +255,7 @@ if errors.As(err, &oe) {
 Other typed errors you may see:
 
   - `*godark.AuthenticationError` -- login failed (bad API key, expired token)
-  - `*godark.SessionError`        -- HPKE setup handshake or rekey failed
+  - `*godark.SessionError`        -- HPKE setup handshake failed (also after `session_invalidated`)
   - `*godark.ConnectionError`     -- WS or HTTP layer failure
   - `*godark.EncryptionError`     -- crypto path returned an error
   - `*godark.TimeoutError`        -- command exceeded its timeout

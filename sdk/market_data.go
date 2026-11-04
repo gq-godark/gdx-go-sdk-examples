@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -18,27 +17,38 @@ import (
 
 // MarketDataMessage is the parsed JSON envelope for one market-data frame.
 //
-// Channels:
-//   - `orderbook` -- L2 snapshot/diff for `Symbol` (gomarket only).
-//   - `trades`    -- trade ticks for `Symbol` (server emits `type=trade`,
-//     singular; the SDK normalises the channel string to plural `trades`).
-//   - `volume` / `open_interest` / `funding_rate` -- public `/ws/v1` feeds
-//     (empty Symbol; callback key is `channel:`).
-//
-// Raw is the underlying decoded JSON object, useful for fields the typed
-// surface doesn't expose yet.
+// GoDark is a darkpool: there is no public order book or trade tape. The
+// public `/ws/v1` channels are `volume`, `open_interest` and `funding_rate`
+// snapshots. Raw is the decoded JSON object.
 type MarketDataMessage struct {
-	Type    string // "orderbook" / "trade" / "status" / "pong" / "error" / ...
-	Channel string // "orderbook" / "trades" / "volume" / ...
-	Symbol  string
+	Type    string // "volume_snapshot" / "open_interest_snapshot" / "funding_rate_snapshot" / ...
+	Channel string // "volume" / "open_interest" / "funding_rate", or "" for control frames
 	Raw     map[string]any
+}
+
+// PublicChannels are the channels served on `/ws/v1`.
+var PublicChannels = []string{"volume", "open_interest", "funding_rate"}
+
+var snapshotChannel = map[string]string{
+	"volume_snapshot":        "volume",
+	"open_interest_snapshot": "open_interest",
+	"funding_rate_snapshot":  "funding_rate",
+}
+
+func isPublicChannel(channel string) bool {
+	for _, c := range PublicChannels {
+		if c == channel {
+			return true
+		}
+	}
+	return false
 }
 
 // MarketDataConfig configures NewMarketDataClient.
 type MarketDataConfig struct {
-	// BaseURL is the edge host origin (e.g. `wss://api.godark-dex.com`).
-	// Resolved via ResolveMarketDataWsUrl (default `/ws/v1`). Defaults to the
-	// production edge when empty.
+	// BaseURL is the edge host origin (e.g. `wss://api.godark-dex.com`); the
+	// client dials its `/ws/v1` path. Defaults to the production edge when
+	// empty.
 	BaseURL string
 
 	// HTTPClient is forwarded to the underlying coder/websocket dialer for
@@ -71,47 +81,6 @@ type MarketDataConfig struct {
 	EventBufferSize int
 }
 
-const orderbookDocsWireMsg = "L2 orderbook is not available on /ws/v1; set GODARK_MARKET_DATA_WS_URL to a direct L2 " +
-	"stream URL, use SubscribePublicChannel for public edge feeds, or " +
-	"GODARK_MARKET_DATA_USE_GOMARKET=1 for local /ws/gomarket"
-
-// GomarketWsURL strips edge `/ws` suffixes and appends `/ws/gomarket`
-// (WebSocket scheme).
-func GomarketWsURL(baseURL string) string {
-	url := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if strings.HasSuffix(url, "/ws/v1") {
-		url = strings.TrimSuffix(url, "/ws/v1")
-	} else if strings.HasSuffix(url, "/ws") {
-		url = strings.TrimSuffix(url, "/ws")
-	}
-	if strings.HasPrefix(url, "http://") {
-		url = "ws://" + strings.TrimPrefix(url, "http://")
-	} else if strings.HasPrefix(url, "https://") {
-		url = "wss://" + strings.TrimPrefix(url, "https://")
-	}
-	return url + "/ws/gomarket"
-}
-
-func envFirst(keys ...string) string {
-	for _, k := range keys {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-func envTruthy(keys ...string) bool {
-	for _, k := range keys {
-		raw := strings.ToLower(strings.TrimSpace(os.Getenv(k)))
-		switch raw {
-		case "1", "true", "yes", "on":
-			return true
-		}
-	}
-	return false
-}
-
 func rewriteHTTPToWS(url string) string {
 	if strings.HasPrefix(url, "http://") {
 		return "ws://" + strings.TrimPrefix(url, "http://")
@@ -134,64 +103,23 @@ func tradingWsURL(baseURL string) string {
 	return url + "/ws/v1"
 }
 
-func isDocsWireURL(raw string) bool {
-	parsed, err := url.Parse(raw)
-	if err == nil && parsed.Path != "" {
-		return strings.HasSuffix(strings.TrimRight(parsed.Path, "/"), "/ws/v1")
-	}
-	cut := raw
-	if i := strings.IndexAny(cut, "?#"); i >= 0 {
-		cut = cut[:i]
-	}
-	return strings.HasSuffix(strings.TrimRight(cut, "/"), "/ws/v1")
-}
-
-// ResolveMarketDataWsURL resolves the market-data WebSocket URL.
-// Hosted edges default to `/ws/v1`. Override with GODARK_MARKET_DATA_WS_URL,
-// or set GODARK_MARKET_DATA_USE_GOMARKET=1 for `/ws/gomarket`.
+// ResolveMarketDataWsURL is the `/ws/v1` URL for baseURL (`http(s)` is
+// rewritten to `ws(s)`).
 func ResolveMarketDataWsURL(baseURL string) string {
-	if override := envFirst("GODARK_MARKET_DATA_WS_URL", "GDX_MARKET_DATA_WS_URL"); override != "" {
-		return override
-	}
-	if envTruthy("GODARK_MARKET_DATA_USE_GOMARKET", "GDX_MARKET_DATA_USE_GOMARKET") {
-		return GomarketWsURL(baseURL)
-	}
 	return tradingWsURL(baseURL)
 }
 
-// SubscriptionCallbackKey maps a market-data JSON message to callback key
-// `channel:symbol` (mirrors Java/Python).
+// SubscriptionCallbackKey is the public channel a market-data frame belongs
+// to, or "" for control frames. The edge embeds the first snapshot in the
+// subscribe ack as `data.type`.
 func SubscriptionCallbackKey(msg map[string]any) string {
 	typ, _ := msg["type"].(string)
-	data, _ := msg["data"].(map[string]any)
-	// Live edge embeds the snapshot on the subscribe ack: {op, data:{type:"volume_snapshot"}}.
-	if typ == "" && data != nil {
-		typ, _ = data["type"].(string)
+	if typ == "" {
+		if data, ok := msg["data"].(map[string]any); ok {
+			typ, _ = data["type"].(string)
+		}
 	}
-	switch typ {
-	case "status", "subscribed", "unsubscribed", "pong", "error":
-		return ""
-	}
-	symbol, _ := msg["symbol"].(string)
-	if symbol == "" && data != nil {
-		symbol, _ = data["symbol"].(string)
-	}
-	switch typ {
-	case "orderbook":
-		return "orderbook:" + symbol
-	case "trade":
-		return "trades:" + symbol
-	case "volume_snapshot":
-		return "volume:"
-	case "open_interest_snapshot":
-		return "open_interest:"
-	case "funding_rate_snapshot":
-		return "funding_rate:"
-	}
-	if ch, ok := msg["channel"].(string); ok && ch != "" {
-		return ch + ":" + symbol
-	}
-	return ""
+	return snapshotChannel[typ]
 }
 
 // MarketDataClient is the public market-data WebSocket client.
@@ -199,28 +127,23 @@ func SubscriptionCallbackKey(msg map[string]any) string {
 // It auto-reconnects after unexpected disconnects unless DisableAutoReconnect
 // is set or Disconnect() was called intentionally.
 type MarketDataClient struct {
-	url      string
-	docsWire bool
-	cfg      MarketDataConfig
-	bufSize  int
+	url     string
+	cfg     MarketDataConfig
+	bufSize int
 
 	conn   *websocket.Conn
 	connMu sync.Mutex
 	// writeMu serializes frame writes, including pong replies to edge pings.
 	writeMu sync.Mutex
 
-	// per-key callbacks, keyed by "<channel>:<symbol>" (empty symbol for public).
+	// callbacks per public channel.
 	cbMu      sync.RWMutex
 	callbacks map[string][]func(MarketDataMessage)
 
-	// every decoded event is also pushed onto these buffered channels so a
-	// channel-first style is supported alongside callbacks.
-	orderbookCh chan MarketDataMessage
-	tradesCh    chan MarketDataMessage
-	rawCh       chan MarketDataMessage
+	// every decoded frame is also pushed onto rawCh.
+	rawCh chan MarketDataMessage
 
-	// desired subscriptions across reconnects (caller-controlled).
-	// Keys are "channel:symbol" or "public\0channel" for public edge feeds.
+	// channels to subscribe again after a reconnect (caller-controlled).
 	desiredMu sync.Mutex
 	desired   map[string]struct{}
 
@@ -278,13 +201,10 @@ func NewMarketDataClient(cfg MarketDataConfig) *MarketDataClient {
 
 	return &MarketDataClient{
 		url:                  resolved,
-		docsWire:             isDocsWireURL(resolved),
 		cfg:                  cfg,
 		bufSize:              bufSize,
 		disableAutoReconnect: cfg.DisableAutoReconnect,
 		callbacks:            make(map[string][]func(MarketDataMessage)),
-		orderbookCh:          make(chan MarketDataMessage, bufSize),
-		tradesCh:             make(chan MarketDataMessage, bufSize),
 		rawCh:                make(chan MarketDataMessage, bufSize),
 		desired:              make(map[string]struct{}),
 	}
@@ -367,15 +287,8 @@ func (m *MarketDataClient) connectInternal(ctx context.Context) error {
 		pending = append(pending, k)
 	}
 	m.desiredMu.Unlock()
-	for _, key := range pending {
-		if strings.HasPrefix(key, "public\x00") {
-			_ = m.sendPublicSubscribe(ctx, key[len("public\x00"):])
-			continue
-		}
-		ch, sym := splitSubKey(key)
-		if ch != "" {
-			_ = m.sendSubscribeFrame(ctx, ch, sym)
-		}
+	for _, channel := range pending {
+		_ = m.sendChannelOp(ctx, "subscribe", channel)
 	}
 	return nil
 }
@@ -404,67 +317,34 @@ func (m *MarketDataClient) Disconnect() {
 	m.wg.Wait()
 }
 
-// SubscribeOrderbook subscribes to L2 orderbook updates for symbol, with an
-// optional callback. Not available on `/ws/v1` (docs wire).
-func (m *MarketDataClient) SubscribeOrderbook(ctx context.Context, symbol string, cb func(MarketDataMessage)) error {
-	if m.docsWire {
-		return errors.New(orderbookDocsWireMsg)
-	}
-	return m.subscribe(ctx, "orderbook", symbol, cb)
-}
-
-// SubscribeTrades subscribes to trade events for symbol, with an optional
-// callback.
-func (m *MarketDataClient) SubscribeTrades(ctx context.Context, symbol string, cb func(MarketDataMessage)) error {
-	return m.subscribe(ctx, "trades", symbol, cb)
-}
-
-// SubscribePublicChannel subscribes to a public `/ws/v1` edge channel
-// (volume, open_interest, funding_rate).
+// SubscribePublicChannel subscribes to `volume`, `open_interest` or
+// `funding_rate`, with an optional callback.
 func (m *MarketDataClient) SubscribePublicChannel(ctx context.Context, channel string, cb func(MarketDataMessage)) error {
-	if channel == "" {
-		return errors.New("channel is required")
+	if !isPublicChannel(channel) {
+		return fmt.Errorf("unknown public channel %q; use one of %s", channel, strings.Join(PublicChannels, ", "))
 	}
-	if !m.docsWire {
-		return errors.New("SubscribePublicChannel requires /ws/v1 edge URL")
-	}
-	key := channel + ":"
 	if cb != nil {
 		m.cbMu.Lock()
-		m.callbacks[key] = append(m.callbacks[key], cb)
+		m.callbacks[channel] = append(m.callbacks[channel], cb)
 		m.cbMu.Unlock()
 	}
 	m.desiredMu.Lock()
-	m.desired["public\x00"+channel] = struct{}{}
+	m.desired[channel] = struct{}{}
 	m.desiredMu.Unlock()
-	return m.sendPublicSubscribe(ctx, channel)
+	return m.sendChannelOp(ctx, "subscribe", channel)
 }
 
-// Unsubscribe removes the (channel, symbol) subscription, sending an
-// unsubscribe op to the server and dropping any callbacks for the key.
-func (m *MarketDataClient) Unsubscribe(ctx context.Context, channel, symbol string) error {
-	key := subKey(channel, symbol)
+// UnsubscribePublicChannel drops the channel's callbacks and sends an
+// unsubscribe op.
+func (m *MarketDataClient) UnsubscribePublicChannel(ctx context.Context, channel string) error {
 	m.cbMu.Lock()
-	delete(m.callbacks, key)
-	delete(m.callbacks, channel+":")
+	delete(m.callbacks, channel)
 	m.cbMu.Unlock()
 	m.desiredMu.Lock()
-	delete(m.desired, key)
-	delete(m.desired, "public\x00"+channel)
+	delete(m.desired, channel)
 	m.desiredMu.Unlock()
-	if m.docsWire {
-		return m.sendUnsubscribeFrame(ctx, channel, symbol)
-	}
-	return m.sendAction(ctx, "unsubscribe", channel, symbol)
+	return m.sendChannelOp(ctx, "unsubscribe", channel)
 }
-
-// OrderbookEvents returns a receive-only channel that emits every decoded
-// orderbook frame across all subscribed symbols. Channel-first consumers
-// can switch on `msg.Symbol`.
-func (m *MarketDataClient) OrderbookEvents() <-chan MarketDataMessage { return m.orderbookCh }
-
-// TradesEvents returns a receive-only channel of every decoded trades frame.
-func (m *MarketDataClient) TradesEvents() <-chan MarketDataMessage { return m.tradesCh }
 
 // RawEvents returns a receive-only channel of every decoded frame,
 // including control frames (`status`, `pong`, `error`, ...). Useful for
@@ -498,121 +378,18 @@ func (m *MarketDataClient) OnReconnect(cb func()) {
 // Internals
 // -----------------------------------------------------------------------
 
-func (m *MarketDataClient) subscribe(ctx context.Context, channel, symbol string, cb func(MarketDataMessage)) error {
-	if symbol == "" {
-		return errors.New("symbol is required")
-	}
-	key := subKey(channel, symbol)
-	if cb != nil {
-		m.cbMu.Lock()
-		m.callbacks[key] = append(m.callbacks[key], cb)
-		m.cbMu.Unlock()
-	}
-	m.desiredMu.Lock()
-	m.desired[key] = struct{}{}
-	m.desiredMu.Unlock()
-	return m.sendSubscribeFrame(ctx, channel, symbol)
-}
-
-func (m *MarketDataClient) sendPublicSubscribe(ctx context.Context, channel string) error {
+func (m *MarketDataClient) sendChannelOp(ctx context.Context, op, channel string) error {
 	m.connMu.Lock()
 	conn := m.conn
 	m.connMu.Unlock()
 	if conn == nil {
 		return nil
 	}
-	payload := map[string]any{
-		"id": uuid.NewString(),
-		"op": "subscribe",
-		"args": []map[string]any{
-			{"channel": channel},
-		},
-	}
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	if err := m.writeText(ctx, conn, b); err != nil {
-		m.handleWriteError(ctx, conn, err)
-		return err
-	}
-	return nil
-}
-
-func (m *MarketDataClient) sendSubscribeFrame(ctx context.Context, channel, symbol string) error {
-	m.connMu.Lock()
-	conn := m.conn
-	m.connMu.Unlock()
-	if conn == nil {
-		return nil
-	}
-	var payload map[string]any
-	if m.docsWire {
-		payload = map[string]any{
-			"id": uuid.NewString(),
-			"op": "subscribe",
-			"args": []map[string]any{
-				{"channel": channel, "symbol": symbol},
-			},
-		}
-	} else {
-		payload = map[string]any{
-			"action":  "subscribe",
-			"channel": channel,
-			"symbol":  symbol,
-		}
-	}
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	if err := m.writeText(ctx, conn, b); err != nil {
-		m.handleWriteError(ctx, conn, err)
-		return err
-	}
-	return nil
-}
-
-func (m *MarketDataClient) sendUnsubscribeFrame(ctx context.Context, channel, symbol string) error {
-	m.connMu.Lock()
-	conn := m.conn
-	m.connMu.Unlock()
-	if conn == nil {
-		return nil
-	}
-	arg := map[string]any{"channel": channel}
-	if symbol != "" {
-		arg["symbol"] = symbol
-	}
-	payload := map[string]any{
+	b, err := json.Marshal(map[string]any{
 		"id":   uuid.NewString(),
-		"op":   "unsubscribe",
-		"args": []map[string]any{arg},
-	}
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	if err := m.writeText(ctx, conn, b); err != nil {
-		m.handleWriteError(ctx, conn, err)
-		return err
-	}
-	return nil
-}
-
-func (m *MarketDataClient) sendAction(ctx context.Context, action, channel, symbol string) error {
-	m.connMu.Lock()
-	conn := m.conn
-	m.connMu.Unlock()
-	if conn == nil {
-		return nil
-	}
-	payload := map[string]any{
-		"action":  action,
-		"channel": channel,
-		"symbol":  symbol,
-	}
-	b, err := json.Marshal(payload)
+		"op":   op,
+		"args": []map[string]any{{"channel": channel}},
+	})
 	if err != nil {
 		return err
 	}
@@ -768,13 +545,7 @@ func (m *MarketDataClient) heartbeatLoop() {
 			if conn == nil {
 				return
 			}
-			var payload map[string]any
-			if m.docsWire {
-				payload = map[string]any{"id": uuid.NewString(), "op": "ping"}
-			} else {
-				payload = map[string]any{"action": "ping"}
-			}
-			b, _ := json.Marshal(payload)
+			b, _ := json.Marshal(map[string]any{"id": uuid.NewString(), "op": "ping"})
 			pingCtx, cancel := context.WithTimeout(m.loopCtx, 5*time.Second)
 			err := m.writeText(pingCtx, conn, b)
 			cancel()
@@ -791,45 +562,14 @@ func (m *MarketDataClient) heartbeatLoop() {
 
 func (m *MarketDataClient) dispatch(obj map[string]any) {
 	typ, _ := obj["type"].(string)
-	symbol, _ := obj["symbol"].(string)
-
-	msg := MarketDataMessage{
-		Type:   typ,
-		Symbol: symbol,
-		Raw:    obj,
-	}
-	switch typ {
-	case "orderbook":
-		msg.Channel = "orderbook"
-	case "trade":
-		msg.Channel = "trades"
-	case "volume_snapshot":
-		msg.Channel = "volume"
-	case "open_interest_snapshot":
-		msg.Channel = "open_interest"
-	case "funding_rate_snapshot":
-		msg.Channel = "funding_rate"
-	default:
-		if ch, ok := obj["channel"].(string); ok {
-			msg.Channel = ch
-		}
-	}
-
+	channel := SubscriptionCallbackKey(obj)
+	msg := MarketDataMessage{Type: typ, Channel: channel, Raw: obj}
 	nonBlockingSend(m.rawCh, msg)
-
-	switch msg.Channel {
-	case "orderbook":
-		nonBlockingSend(m.orderbookCh, msg)
-	case "trades":
-		nonBlockingSend(m.tradesCh, msg)
-	}
-
-	route := SubscriptionCallbackKey(obj)
-	if route == "" {
+	if channel == "" {
 		return
 	}
 	m.cbMu.RLock()
-	cbs := append([]func(MarketDataMessage){}, m.callbacks[route]...)
+	cbs := append([]func(MarketDataMessage){}, m.callbacks[channel]...)
 	m.cbMu.RUnlock()
 	for _, cb := range cbs {
 		safeCallMarket(cb, msg)
@@ -884,7 +624,7 @@ func (m *MarketDataClient) reconnectLoop() {
 		}
 
 		if delay := currentReconnectBackoff(attempt); delay > 0 {
-			sleepFor(delay)
+			sleepFor(context.Background(), delay)
 		}
 		attempt++
 
@@ -911,14 +651,4 @@ func (m *MarketDataClient) fireReconnectCallbacks() {
 func safeCallMarket(cb func(MarketDataMessage), v MarketDataMessage) {
 	defer func() { _ = recover() }()
 	cb(v)
-}
-
-func subKey(channel, symbol string) string { return channel + ":" + symbol }
-
-func splitSubKey(key string) (string, string) {
-	i := strings.IndexByte(key, ':')
-	if i < 0 {
-		return "", ""
-	}
-	return key[:i], key[i+1:]
 }

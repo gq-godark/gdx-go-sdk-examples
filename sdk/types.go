@@ -10,13 +10,10 @@ type LeverageSetting struct {
 	Leverage int32
 }
 
-// LeverageSettings is the per-user leverage snapshot returned by
-// GodarkRestClient.GetLeverage via `GET /api/v1/leverage` and pushed over
-// the encrypted WS as `leverage_settings`. REST responses leave UserUUID
-// empty and ServerTimestamp at zero.
+// LeverageSettings is the per-user leverage snapshot pushed over the
+// encrypted WS as `leverage_settings`.
 type LeverageSettings struct {
 	Account         string
-	UserUUID        string
 	Settings        []LeverageSetting
 	ServerTimestamp uint64
 }
@@ -32,8 +29,6 @@ type PlaceOrderOptions struct {
 	ClientOrderID string
 	// PegOffsetBps is signed bps vs Pyth mark for PEG orders.
 	PegOffsetBps *int32
-	// TriggerPrice is the mark trigger for STOP_MARKET / STOP_LIMIT orders.
-	TriggerPrice *string
 	// TakeProfitPrice attaches TP at placement (optional; may also use AmendTpsl).
 	TakeProfitPrice *string
 	// StopLossPrice attaches SL at placement (optional; may also use AmendTpsl).
@@ -152,12 +147,9 @@ type BatchModifyAck struct {
 
 // TpslAck is the RPC reply for amend / cancel TP-SL (live feed remains TpslUpdate).
 type TpslAck struct {
-	CorrelationID uint64
 	ParentOrderID string
 	TakeProfit    string
 	StopLoss      string
-	Status        string
-	Kind          string
 	ErrorCode     *uint32
 	RejectText    string
 }
@@ -166,7 +158,6 @@ type TpslAck struct {
 type OrderUpdate struct {
 	OrderID       string
 	Account       string
-	UserUUID      string
 	SymbolID      int64
 	Side          Side
 	Status        OrderStatus
@@ -181,7 +172,7 @@ type OrderUpdate struct {
 	Msg           string
 	ReduceOnly    bool
 	PostOnly      bool
-	CorrelationID uint64
+	CorrelationID string
 	Timestamp     uint64
 	// Leverage is the client-selected leverage at order-placement time (1 = 1x).
 	Leverage int32
@@ -194,24 +185,27 @@ type OrderUpdate struct {
 	// TradingFee is an exact decimal string, including a leading minus for maker
 	// rebates. Empty when the proto field is absent.
 	TradingFee string
-	// TriggeredOrderID is the venue id of the spawned child when a stop
-	// parent becomes TRIGGERED. Empty when absent.
-	TriggeredOrderID string
+	// TakeProfit and StopLoss are decimal strings; empty when absent.
+	TakeProfit string
+	StopLoss   string
+	// PegOffsetBps is set for PEG orders.
+	PegOffsetBps *int32
 }
 
-// PositionUpdate is a push frame describing a single position delta (fill,
-// open, close, funding settlement).
-type PositionUpdate struct {
-	UserUUID      string
+// TpslUpdate is a TP/SL lifecycle push (tpsl_update) on the orders channel.
+// Status is PENDING, ACTIVE, TRIGGERED or CANCELLED. FiredLeg names the leg
+// (TAKE_PROFIT or STOP_LOSS) that caused a TRIGGERED close. Kind is ORDER
+// (parent fill quantity) or POSITION (live size). Unknown wire values are empty.
+type TpslUpdate struct {
+	ParentOrderID string
+	Account       string
 	SymbolID      int64
-	Side          Side
-	UpdateType    PositionUpdateType
-	Size          string
-	EntryPrice    string
-	PreviousSize  string
-	FillPrice     string
-	FillQty       string
-	CorrelationID uint64
+	PositionSide  Side
+	TakeProfit    string
+	StopLoss      string
+	Status        string
+	FiredLeg      string
+	Kind          string
 	Timestamp     uint64
 }
 
@@ -234,10 +228,9 @@ type AccountSummary struct {
 // AccountSummaryUpdate is an encrypted account summary (REST snapshot or WS push).
 type AccountSummaryUpdate struct {
 	OwnerAccount    string
-	UserUUID        string
 	ServerTimestamp uint64
 	Summary         *AccountSummary
-	CorrelationID   uint64
+	CorrelationID   string
 	AsOfTx          uint64
 }
 
@@ -257,7 +250,7 @@ type OrderRow struct {
 	TimeInForce       TimeInForce
 	Leverage          int32
 	Timestamp         uint64
-	CorrelationID     uint64
+	CorrelationID     string
 	ExpiryTime        *uint64
 	ReduceOnly        bool
 	PostOnly          bool
@@ -266,7 +259,6 @@ type OrderRow struct {
 	TpslStatus        string
 	CloseReason       string
 	PegOffsetBps      *int32
-	TriggerPrice      string
 	AvgFillPrice      string
 	CancelReason      CancelReason
 	RejectReasonCode  *uint32
@@ -274,9 +266,6 @@ type OrderRow struct {
 	TradingFee        string
 	TerminalTimestamp *uint64
 	ClientOrderID     string
-	// TriggeredOrderID is the venue id of the child order on a TRIGGERED
-	// stop parent. Empty when absent.
-	TriggeredOrderID string
 }
 
 // OpenOrderRow is one resting order within an OpenOrdersSnapshot.
@@ -287,6 +276,22 @@ type OpenOrderRow struct {
 	Price        string
 	Quantity     string
 	RemainingQty string
+	FilledQty    string
+	// Side, Status, OrderType and TimeInForce are empty when the wire value is unknown.
+	Side          Side
+	Status        OrderStatus
+	OrderType     OrderType
+	TimeInForce   TimeInForce
+	Timestamp     uint64
+	CorrelationID string
+	ExpiryTime    *uint64
+	ReduceOnly    bool
+	PostOnly      bool
+	TakeProfit    string
+	StopLoss      string
+	TpslStatus    string
+	CloseReason   string
+	PegOffsetBps  *int32
 }
 
 // OpenOrdersSnapshot is the authoritative view of all open orders for the
@@ -294,7 +299,7 @@ type OpenOrderRow struct {
 type OpenOrdersSnapshot struct {
 	Rows            []OpenOrderRow
 	ServerTimestamp uint64
-	CorrelationID   uint64
+	CorrelationID   string
 }
 
 // PositionRow is one row within a PositionsSnapshot.
@@ -308,116 +313,32 @@ type PositionRow struct {
 	UnrealizedPnl      string
 	Notional           string
 	MarkPublishTimeSec uint64
+	// TakeProfit and StopLoss are the position's active TP/SL; empty when absent.
+	TakeProfit string
+	StopLoss   string
 }
 
 // PositionsSnapshot is the periodic / event-triggered authoritative view of
 // all open positions for the authenticated user.
 type PositionsSnapshot struct {
 	Account         string
-	UserUUID        string
 	Rows            []PositionRow
 	ServerTimestamp uint64
 	Source          PositionsSnapshotSource
-	// CorrelationID echoes the SubscribePositions request id where present.
-	CorrelationID uint64
+	// CorrelationID echoes the SubscribePositions request id where present
+	// (32 lowercase hex digits of the u128; empty when absent).
+	CorrelationID string
+	// AsOfTx is the L2 transaction count when the snapshot was built; equal to
+	// AccountSummaryUpdate.AsOfTx means the same state.
+	AsOfTx uint64
 }
 
-// SystemHealthUpdate is a unified component health report.
-type SystemHealthUpdate struct {
-	ComponentID    string
-	State          int32
-	Serving        bool
-	Cause          string
-	UpdatedAtNanos uint64
-	Sequence       uint64
-	SchemaVersion  uint32
-}
-
-// BalanceUpdate is a push frame describing the user's collateral balance.
-type BalanceUpdate struct {
-	Account           string
-	UserUUID          string
-	BalanceRaw        uint64
-	Timestamp         uint64
-	Balance           string
-	SignedBalance8dp  int64
-	FreeCollateral8dp uint64
-}
-
-// Balance is the REST snapshot returned by
-// GodarkRestClient.GetBalance(ctx, owner). It reports the on-chain
-// USDT balance breakdown across the user's wallet, in-flight shield
-// deposits, and the sequencer-tracked shielded trading balance.
-//
-// All `*Raw` fields are u64 amounts in the asset's smallest denomination
-// (USDT decimals; today this is 1e6 = 1 USDT). Numeric ordering on the
-// wire is decimal-encoded as strings (because u64 doesn't roundtrip
-// JSON safely); the SDK parses them back to uint64 here.
-//
-//	WalletUSDTRaw      - SPL USDT sitting in the user's owner-controlled
-//	                     ATA (the on-chain wallet); funds that can be
-//	                     shielded.
-//	PendingDepositsRaw - shield deposits the user has signed but the
-//	                     sequencer has not yet credited (e.g. inflight
-//	                     Solana txs).
-//	ShieldedBalanceRaw - the user's shielded balance held inside the
-//	                     pool, as tracked by the sequencer. This is the
-//	                     same number streamed by the BalanceUpdate WS
-//	                     push, but as an on-demand snapshot.
-//	WalletUSDTUI       - the same wallet amount expressed as the
-//	                     ui-decimal preview (USDT human units, e.g.
-//	                     12.345). Convenience only; do not use for
-//	                     arithmetic -- always reconcile against
-//	                     WalletUSDTRaw.
-type Balance struct {
-	WalletUSDTRaw      uint64
-	PendingDepositsRaw uint64
-	ShieldedBalanceRaw uint64
-	WalletUSDTUI       float64
-}
-
-// MeProfile is the REST profile snapshot returned by
-// GodarkRestClient.GetMe, fetched from `GET /api/v1/auth/me`. Notably
-// WalletAddress is the Solana base58 owner pubkey the SDK passes as the
-// path parameter to GetBalance.
-type MeProfile struct {
-	ID            string
-	DynamicUserID string
-	Email         string
-	WalletAddress string
-	ReferralCode  string
-	Tier          string
-}
-
-// MarginAlert is a push frame describing a margin tier transition / recovery.
-type MarginAlert struct {
-	Owner            string
-	SymbolID         int64
-	Tier             int32
-	MarginRatioBps   int64
-	MarkPrice        string
-	LiquidationPrice string
-	TS               uint64
-	StateVersion     uint64
-	Recovered        bool
-}
-
-// FundingRateUpdate is a push frame describing per-symbol funding ticks.
+// FundingRateUpdate is one per-symbol funding tick from the public funding_rate channel.
 type FundingRateUpdate struct {
 	SymbolID        int64
 	FundingRate     string
 	Timestamp       uint64
 	LastFundingRate string
-}
-
-// SettlementUpdate is a push frame describing a settlement batch lifecycle
-// transition (Submitted / Confirmed / Failed).
-type SettlementUpdate struct {
-	BatchID           uint64
-	Status            SettlementBatchStatus
-	TxSignature       string
-	Timestamp         uint64
-	AffectedUserUUIDs []string
 }
 
 // UnknownSequencerPush is emitted by the proto bridge when the sequencer

@@ -4,12 +4,12 @@
 //
 //  1. Load credentials from `.env` / environment.
 //  2. Connect: Ed25519-signed WebSocket login, then HPKE.
-//  3. Wire up channel-first push receivers (order / position / health / etc.).
+//  3. Wire up channel-first push receivers (order / position / account / etc.).
 //  4. Subscribe to the private order + position channels.
 //  5. Place, modify, and cancel orders. Prices and sizes are decimal strings.
-//     SlippageBps is only for MARKET and STOP_MARKET. PEG is incompatible
+//     SlippageBps is only for MARKET. PEG is incompatible
 //     with post-only. ClientOrderID is sealed inside the encrypted place.
-//     The sequencer owns the live mapping. There is no _register_coid.
+//     The sequencer owns the live mapping.
 //     Prices are rounded to the instrument tick_size.
 //  6. Drain queued updates between actions. Disconnect does not cancel
 //     resting orders, so the example cancels its own orders.
@@ -60,10 +60,9 @@ func main() {
 	fmt.Println(sep)
 	fmt.Println("  GoDark Go SDK -- Trader Reference Example")
 	fmt.Println(sep)
-	fmt.Println("Order types: MARKET, LIMIT, PEG, STOP_MARKET, STOP_LIMIT")
-	fmt.Println("SlippageBps: MARKET and STOP_MARKET only. PEG cannot be post-only.")
+	fmt.Println("Order types: MARKET, LIMIT, PEG")
+	fmt.Println("SlippageBps: MARKET only. PEG cannot be post-only.")
 
-	legacyKey := envloader.First("GODARK_API_KEY", "GDX_API_KEY")
 	edge := envloader.First("GODARK_EDGE_URL", "GDX_EDGE_URL")
 	wsURL := envloader.WSOrigin(edge)
 	if wsURL == "" {
@@ -89,17 +88,13 @@ func main() {
 			CommandTimeout:       10 * time.Second,
 		},
 	}
-	if legacyKey != "" {
-		cfg.APIKey = legacyKey
-	} else {
-		apiKeyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
-		privateKey := envloader.PrivateKey()
-		if apiKeyID == "" || privateKey == "" {
-			log.Fatal("Missing credentials. Set GODARK_API_KEY_ID and GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH), or legacy GODARK_API_KEY.")
-		}
-		cfg.APIKeyID = apiKeyID
-		cfg.PrivateKey = privateKey
+	apiKeyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
+	privateKey := envloader.PrivateKey()
+	if apiKeyID == "" || privateKey == "" {
+		log.Fatal("Missing credentials. Set GODARK_API_KEY_ID and GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH).")
 	}
+	cfg.APIKeyID = apiKeyID
+	cfg.PrivateKey = privateKey
 
 	client, err := godark.NewClient(cfg)
 	if err != nil {
@@ -164,7 +159,6 @@ func main() {
 	// Initial settling window: the sequencer pushes a PositionsSnapshot
 	// immediately after the trading session establishes.
 	time.Sleep(200 * time.Millisecond)
-	drainPositionUpdates(client)
 	drainPositionsSnapshots(client)
 
 	// Leverage is per-symbol account state (not a PlaceOrder/MassQuote field).
@@ -178,7 +172,6 @@ func main() {
 	restCfg := godark.RestClientConfig{
 		BaseURL:    envloader.HTTPOrigin(edge),
 		Account:    cfg.Account,
-		APIKey:     cfg.APIKey,
 		APIKeyID:   cfg.APIKeyID,
 		PrivateKey: cfg.PrivateKey,
 	}
@@ -248,7 +241,7 @@ func main() {
 		return
 	}
 	fmt.Printf("Modifying order price to %s...\n", modifyPx)
-	if mAck, mErr := client.ModifyOrder(ctx, buyAck.OrderID, symbol, &modifyPx, nil, nil); mErr != nil {
+	if mAck, mErr := client.ModifyOrder(ctx, buyAck.OrderID, symbol, &modifyPx, nil); mErr != nil {
 		envloader.PrintOrderError("Modify rejected", mErr)
 		exitCode = 1
 		return
@@ -444,11 +437,8 @@ func main() {
 
 	// Drain anything that arrived during the session.
 	snapCount := drainPositionsSnapshots(client)
-	healthCount := drainHealth(client)
-	balanceCount := drainBalances(client)
-	marginCount := drainMargins(client)
+	accountCount := drainAccountSummaries(client)
 	fundingCount := drainFunding(client)
-	settleCount := drainSettlement(client)
 
 	for {
 		select {
@@ -461,8 +451,8 @@ func main() {
 leverageDrained:
 	fmt.Println(sep)
 	fmt.Println("  Session complete")
-	fmt.Printf("  Pushes: snapshots=%d  health=%d  balance=%d  margin=%d  funding=%d  settle=%d  leverage=%d\n",
-		snapCount, healthCount, balanceCount, marginCount, fundingCount, settleCount, leverageCount.Load())
+	fmt.Printf("  Pushes: snapshots=%d  account=%d  funding=%d  leverage=%d\n",
+		snapCount, accountCount, fundingCount, leverageCount.Load())
 	fmt.Println(sep)
 }
 
@@ -514,20 +504,6 @@ func drainOrderUpdates(c *godark.GodarkClient, label string) {
 	}
 }
 
-func drainPositionUpdates(c *godark.GodarkClient) int {
-	count := 0
-	ch := c.PositionUpdates()
-	for {
-		select {
-		case p := <-ch:
-			count++
-			fmt.Printf("POS    side=%s  size=%s  entry=%s\n", p.Side, p.Size, p.EntryPrice)
-		default:
-			return count
-		}
-	}
-}
-
 func drainPositionsSnapshots(c *godark.GodarkClient) int {
 	count := 0
 	ch := c.PositionsSnapshots()
@@ -556,44 +532,16 @@ func drainPositionsSnapshots(c *godark.GodarkClient) int {
 	}
 }
 
-func drainHealth(c *godark.GodarkClient) int {
+func drainAccountSummaries(c *godark.GodarkClient) int {
 	count := 0
-	ch := c.SystemHealthUpdates()
-	for {
-		select {
-		case h := <-ch:
-			count++
-			fmt.Printf("HEALTH component=%s  state=%d  serving=%v  cause=%q\n",
-				h.ComponentID, h.State, h.Serving, h.Cause)
-		default:
-			return count
-		}
-	}
-}
-
-func drainBalances(c *godark.GodarkClient) int {
-	count := 0
-	ch := c.BalanceUpdates()
-	for {
-		select {
-		case b := <-ch:
-			count++
-			fmt.Printf("BAL    balance_raw=%d\n", b.BalanceRaw)
-		default:
-			return count
-		}
-	}
-}
-
-func drainMargins(c *godark.GodarkClient) int {
-	count := 0
-	ch := c.MarginAlerts()
+	ch := c.AccountSummaries()
 	for {
 		select {
 		case a := <-ch:
 			count++
-			fmt.Printf("MARGIN symbol=%d  tier=%d  ratio_bps=%d\n",
-				a.SymbolID, a.Tier, a.MarginRatioBps)
+			if a.Summary != nil {
+				fmt.Printf("ACCOUNT equity=%s  available=%s\n", a.Summary.Equity, a.Summary.Available)
+			}
 		default:
 			return count
 		}
@@ -609,20 +557,6 @@ func drainFunding(c *godark.GodarkClient) int {
 			count++
 			fmt.Printf("FUND   symbol=%d  rate=%s  last=%s\n",
 				f.SymbolID, f.FundingRate, f.LastFundingRate)
-		default:
-			return count
-		}
-	}
-}
-
-func drainSettlement(c *godark.GodarkClient) int {
-	count := 0
-	ch := c.SettlementUpdates()
-	for {
-		select {
-		case s := <-ch:
-			count++
-			fmt.Printf("SETTLE batch=%d  status=%s\n", s.BatchID, s.Status)
 		default:
 			return count
 		}
