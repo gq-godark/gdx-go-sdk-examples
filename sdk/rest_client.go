@@ -447,7 +447,8 @@ func (c *GodarkRestClient) GetVolume(ctx context.Context) (map[string]any, error
 }
 
 // GetHistoryRecords calls signed `GET /api/v1/history/records`.
-// `records` are base64 sealed envelopes.
+// `records` are base64 sealed envelopes; open each with OpenOrderHistory and
+// the private key from ParseViewingKey.
 func (c *GodarkRestClient) GetHistoryRecords(ctx context.Context, kind string, limit int, cursor string) (map[string]any, error) {
 	if c.signer == nil {
 		return nil, fmt.Errorf("REST history requires api key credentials")
