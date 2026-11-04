@@ -348,6 +348,23 @@ func (t *Transport) GetOpenInterest(ctx context.Context) ([]map[string]any, erro
 	return asObjectSlice(v, path)
 }
 
+// GetHistoryRecords calls signed `GET /api/v1/history/records`.
+// The body is `{records, next_cursor}`, not a `{code, data}` envelope.
+func (t *Transport) GetHistoryRecords(ctx context.Context, signer *Signer, kind string, limit int, cursor string) (map[string]any, error) {
+	if kind == "" {
+		kind = "order"
+	}
+	q := url.Values{}
+	q.Set("kind", kind)
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	return t.doJSONRaw(ctx, http.MethodGet, "/api/v1/history/records", signer, nil, q)
+}
+
 // GetVolume issues `GET /api/v1/market-data/volume` (public, raw object).
 func (t *Transport) GetVolume(ctx context.Context) (map[string]any, error) {
 	return t.doJSONRaw(ctx, http.MethodGet, "/api/v1/market-data/volume", nil, nil, nil)

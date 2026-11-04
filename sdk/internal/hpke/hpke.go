@@ -212,6 +212,27 @@ func SetupSession(recipientPublic []byte, info []byte) ([]byte, *SealedSession, 
 	return enc, sealed, nil
 }
 
+// OpenBase opens one HPKE base ciphertext with a raw X25519 private key.
+func OpenBase(privateKey, encappedKey, info, ciphertext, aad []byte) ([]byte, error) {
+	if len(privateKey) != KeyLen || len(encappedKey) != EncappedKeyLen {
+		return nil, fmt.Errorf("viewing key and encapped key must be 32 bytes")
+	}
+	scheme := hpke.KEM_X25519_HKDF_SHA256.Scheme()
+	sk, err := scheme.UnmarshalBinaryPrivateKey(privateKey)
+	if err != nil {
+		return nil, fmt.Errorf("HPKE private key: %w", err)
+	}
+	receiver, err := suite.NewReceiver(sk, info)
+	if err != nil {
+		return nil, err
+	}
+	ctx, err := receiver.Setup(encappedKey)
+	if err != nil {
+		return nil, err
+	}
+	return ctx.Open(ciphertext, aad)
+}
+
 // OpenSession is the sequencer (recipient): open encapped key with static private key.
 func OpenSession(recipient *StaticKeyPair, encappedKey, info []byte) (*SealedSession, error) {
 	if len(encappedKey) != EncappedKeyLen {

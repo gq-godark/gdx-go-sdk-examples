@@ -446,6 +446,15 @@ func (c *GodarkRestClient) GetVolume(ctx context.Context) (map[string]any, error
 	return c.http.GetVolume(ctx)
 }
 
+// GetHistoryRecords calls signed `GET /api/v1/history/records`.
+// `records` are base64 sealed envelopes.
+func (c *GodarkRestClient) GetHistoryRecords(ctx context.Context, kind string, limit int, cursor string) (map[string]any, error) {
+	if c.signer == nil {
+		return nil, fmt.Errorf("REST history requires api key credentials")
+	}
+	return c.http.GetHistoryRecords(ctx, c.signer, kind, limit, cursor)
+}
+
 // GetTime calls `GET /api/v1/time` (public; Connect not required).
 func (c *GodarkRestClient) GetTime(ctx context.Context) (map[string]any, error) {
 	return c.http.TimePublic(ctx)
