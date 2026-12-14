@@ -39,7 +39,7 @@ const defaultEdgeBaseURL = "wss://api.godark-dex.com"
 const defaultDevnetEdgeBaseURL = "wss://api.devnet.godark-dex.com"
 
 // Sequencer HPKE static public key for public testnet (64 hex).
-const testnetHpkeStaticPublicKeyHex = "a9fdd7f26c0de36d82811e9fe1df2509960cd5b25eef037355e209b9222bea7d"
+const testnetHpkeStaticPublicKeyHex = "ebd6646795900d8db2fe30a8f990476aef82a0967b312e556f79e955bc778f20"
 
 // Sequencer HPKE static public key for public devnet (64 hex).
 const devnetHpkeStaticPublicKeyHex = "a6807e2f6cd04b54cc19be2fd4faea2a1239f1e2896912d91222678ab54cdd45"
