@@ -1,13 +1,13 @@
 # GoDark Go SDK Examples
 
-Official GoDark Go SDK (`godark`) and runnable dark-pool trading examples. The SDK source and pre-generated protobuf bindings are bundled under `./sdk/` (`replace ... => ./sdk` in `go.mod`) — clone this tag and build with `go build ./examples/...` directly — either download the self-contained [`godark-go-sdk-v0.2.0-devnet.zip`](https://github.com/gq-godark/gdx-go-sdk-examples/releases/tag/v0.2.0-devnet) release bundle or clone `-b v0.2.0-devnet` directly.
+Official GoDark Go SDK (`godark`) and runnable dark-pool trading examples. The SDK source and pre-generated protobuf bindings are bundled under `./sdk/` (`replace ... => ./sdk` in `go.mod`) — either download the self-contained [`godark-go-sdk-v0.2.0-devnet.zip`](https://github.com/gq-godark/gdx-go-sdk-examples/releases/tag/v0.2.0-devnet) release bundle or clone `-b v0.2.0-devnet` directly.
 
 - **Requirements:** Go 1.22+ with `GOTOOLCHAIN=auto` (Linux, macOS, Windows)
 
 ## Onboarding (DevNet)
 
 1. Open the GoDark DevNet app: `https://app.devnet.godark-dex.com`
-2. Sign up, connect your wallet, and deposit USDC into your **Trading Wallet** (collateral vault).
+2. Sign up, connect your wallet, and deposit USDC into your **Trading Balance** (collateral vault).
 3. Go to **Settings → API Key Management → Create API Key** and save:
    - **API Key ID** (`gdk_...`)
    - **Ed25519 Private Key** (`PKCS#8 PEM`, displayed once)
@@ -15,7 +15,7 @@ Official GoDark Go SDK (`godark`) and runnable dark-pool trading examples. The S
 
 ## Install, build, and run
 
-> **Pre-packaged Release `.zip` option:** Prefer a standalone archive without `git`? Download [`godark-go-sdk-v0.2.0-devnet.zip`](https://github.com/gq-godark/gdx-go-sdk-examples/releases/tag/v0.2.0-devnet), run `unzip godark-go-sdk-v0.2.0-devnet.zip && cd godark-go-sdk-v0.2.0-devnet`, copy `.env.example` to `.env` (`examples/.env` if running Gradle inside `examples/`), and run `go mod download && go build ./examples/...`.
+> **Pre-packaged Release `.zip` option:** Prefer a standalone archive without `git`? Download [`godark-go-sdk-v0.2.0-devnet.zip`](https://github.com/gq-godark/gdx-go-sdk-examples/releases/tag/v0.2.0-devnet), run `unzip godark-go-sdk-v0.2.0-devnet.zip && cd godark-go-sdk-v0.2.0-devnet`, copy `.env.example` to `.env`, and run `go mod download && go build ./examples/...`.
 
 ### 1. One-time OS and Go setup
 
