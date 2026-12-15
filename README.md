@@ -1,6 +1,6 @@
 # GoDark Go SDK Examples
 
-Official GoDark Go SDK (`godark`) and runnable dark-pool trading examples. The SDK source and pre-generated protobuf bindings are bundled under `./sdk/` (`replace ... => ./sdk` in `go.mod`) — clone this tag and build with `go build ./examples/...` directly (do not download older unpinned archive builds from Releases).
+Official GoDark Go SDK (`godark`) and runnable dark-pool trading examples. The SDK source and pre-generated protobuf bindings are bundled under `./sdk/` (`replace ... => ./sdk` in `go.mod`) — clone this tag and build with `go build ./examples/...` directly — either download the self-contained [`godark-go-sdk-v0.2.0-devnet.zip`](https://github.com/gq-godark/gdx-go-sdk-examples/releases/tag/v0.2.0-devnet) release bundle or clone `-b v0.2.0-devnet` directly.
 
 - **Requirements:** Go 1.22+ with `GOTOOLCHAIN=auto` (Linux, macOS, Windows)
 
@@ -14,6 +14,8 @@ Official GoDark Go SDK (`godark`) and runnable dark-pool trading examples. The S
 4. Copy `.env.example` to `.env` and set `GODARK_API_KEY_ID` and `GODARK_PRIVATE_KEY_PATH` (or single-line `GODARK_PRIVATE_KEY`). `GODARK_EDGE_URL` and `GODARK_REST_URL` are already pre-configured for DevNet on `v0.2.0-devnet` (for TestNet `https://app.godark-dex.com`, clone `-b v0.2.0-testnet` instead).
 
 ## Install, build, and run
+
+> **Pre-packaged Release `.zip` option:** Prefer a standalone archive without `git`? Download [`godark-go-sdk-v0.2.0-devnet.zip`](https://github.com/gq-godark/gdx-go-sdk-examples/releases/tag/v0.2.0-devnet), run `unzip godark-go-sdk-v0.2.0-devnet.zip && cd godark-go-sdk-v0.2.0-devnet`, copy `.env.example` to `.env` (`examples/.env` if running Gradle inside `examples/`), and run `go mod download && go build ./examples/...`.
 
 ### 1. One-time OS and Go setup
 
@@ -84,5 +86,13 @@ go run ./examples/rest_client_example
 | `./examples/full_trader_example` | Private streams, post-only place / modify / cancel, mass quote / batch cancel |
 | `./examples/rest_client_example` | Ed25519-signed REST, encrypted account / position / open-order snapshots, public market reads |
 | `./examples/full_trader_rest` | One-shot HPKE REST snapshots and post-only place / modify / cancel |
+
+## Bulk / Mass Quoting & Batch Orders
+
+Both the WebSocket client and REST client natively support market-maker bulk operations (demonstrated in `full_trader_example` and `full_trader_rest`):
+
+- **Mass Quote (`mass_quote` / `massQuote` / `MassQuote`):** Submit **1–20** two-sided `LIMIT` (`GTC` / `GTD`) legs on one symbol in a single encrypted batch; pass `cancel_order_id` (`cancelOrderId` / `CancelOrderID`) per leg on refresh ticks for atomic cancel-replace.
+- **Batch Modify (`batch_modify` / `batchModify` / `BatchModify`):** Post-only bulk amend of **1–20** resting orders (quantity-only decreases preserve FIFO queue priority).
+- **Batch Cancel (`batch_cancel` / `batchCancel` / `BatchCancel`) & Cancel All (`cancel_all_orders` / `cancelAllOrders` / `CancelAllOrders`):** Cancel **1–20** resting order IDs in one batch, or pull all resting orders for a symbol / account over WebSocket.
 
 All prices and sizes on the trading API are **decimal strings** (`"0.001"`, `"67500.5"`). In the bundled examples, `GODARK_ACCOUNT` is resolved automatically via WebSocket login if omitted in `.env`. See [`SDK_REFERENCE.md`](./SDK_REFERENCE.md) for the full client reference.
