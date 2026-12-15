@@ -15,10 +15,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/hpke"
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/identity"
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/rest"
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/session"
+	"github.com/gq-godark/gdx-go-sdk/internal/hpke"
+	"github.com/gq-godark/gdx-go-sdk/internal/identity"
+	"github.com/gq-godark/gdx-go-sdk/internal/rest"
+	"github.com/gq-godark/gdx-go-sdk/internal/session"
 	"google.golang.org/protobuf/proto"
 )
 

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	commonpb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/common/v1"
+	commonpb "github.com/gq-godark/gdx-go-sdk/proto/gdx/common/v1"
 )
 
 // String-typed enums match python / js / java; the underlying string is the

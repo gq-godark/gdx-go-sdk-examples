@@ -10,9 +10,9 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/bech32m"
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/hpke"
-	sequencerpb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/sequencer/v1"
+	"github.com/gq-godark/gdx-go-sdk/internal/bech32m"
+	"github.com/gq-godark/gdx-go-sdk/internal/hpke"
+	sequencerpb "github.com/gq-godark/gdx-go-sdk/proto/gdx/sequencer/v1"
 )
 
 var recordDomain = []byte("gdx-record/v1\x00")

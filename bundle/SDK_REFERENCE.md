@@ -8,7 +8,7 @@ this bundle.
 Fetch the SDK as a normal Go module:
 
 ```bash
-go get gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk@latest
+go get github.com/gq-godark/gdx-go-sdk@latest
 ```
 
 To build offline from this bundle instead, depend on the SDK via a
@@ -21,15 +21,15 @@ module github.com/your-org/your-mm-bot
 
 go 1.26
 
-require gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk v0.2.0
+require github.com/gq-godark/gdx-go-sdk v0.2.0
 
-replace gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk => ./vendor/godark/sdk
+replace github.com/gq-godark/gdx-go-sdk => ./vendor/godark/sdk
 ```
 
 Then import as usual:
 
 ```go
-import godark "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk"
+import godark "github.com/gq-godark/gdx-go-sdk"
 ```
 
 The package name in code is `godark`. The import path ends in `/sdk`, so

@@ -22,9 +22,9 @@ import (
 	"os"
 	"time"
 
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/examples/internal/envloader"
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/examples/internal/tradesafety"
-	godark "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk"
+	"github.com/gq-godark/gdx-go-sdk-examples/examples/internal/envloader"
+	"github.com/gq-godark/gdx-go-sdk-examples/examples/internal/tradesafety"
+	godark "github.com/gq-godark/gdx-go-sdk"
 )
 
 const (

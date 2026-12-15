@@ -36,7 +36,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/wire"
+	"github.com/gq-godark/gdx-go-sdk/internal/wire"
 )
 
 // Config holds optional WebSocket transport settings.

@@ -7,8 +7,8 @@
 package v1
 
 import (
-	v1 "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/common/v1"
-	v11 "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/sequencer/v1"
+	v1 "github.com/gq-godark/gdx-go-sdk/proto/gdx/common/v1"
+	v11 "github.com/gq-godark/gdx-go-sdk/proto/gdx/sequencer/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
