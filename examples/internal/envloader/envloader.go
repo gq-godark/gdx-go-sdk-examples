@@ -11,6 +11,7 @@
 package envloader
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -330,4 +331,40 @@ func PrintOrderError(operation string, err error) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "%s: %v\n", operation, err)
+}
+
+// ResolveAccount returns GODARK_ACCOUNT / GDX_ACCOUNT if set, otherwise resolves
+// the trading account via a quick WebSocket login.
+func ResolveAccount(ctx context.Context, apiKeyID, privateKey, baseURL string) (string, error) {
+	if acct := First("GODARK_ACCOUNT", "GDX_ACCOUNT"); acct != "" {
+		return acct, nil
+	}
+	lower := strings.ToLower(baseURL)
+	if strings.Contains(lower, "127.0.0.1") || strings.Contains(lower, "localhost") {
+		return godark.LocalnetAccount, nil
+	}
+	wsURL := WSOrigin(baseURL)
+	if wsURL == "" {
+		wsURL = godark.EnvironmentTestnet.EdgeBaseURL()
+	}
+	wsCfg := godark.ClientConfig{
+		Environment:            godark.EnvironmentTestnet,
+		BaseURL:                wsURL,
+		APIKeyID:               apiKeyID,
+		PrivateKey:             privateKey,
+		HpkeStaticPublicKeyHex: First("GODARK_HPKE_STATIC_PUBLIC_KEY", "GDX_HPKE_STATIC_PUBLIC_KEY"),
+	}
+	ws, err := godark.NewClient(wsCfg)
+	if err != nil {
+		return "", err
+	}
+	if err := ws.Connect(ctx); err != nil {
+		return "", err
+	}
+	acct := ws.Account()
+	_ = ws.Disconnect()
+	if acct == "" {
+		return "", errors.New("WebSocket login did not return an account")
+	}
+	return acct, nil
 }

@@ -66,6 +66,14 @@ func main() {
 	restCfg.PrivateKey = privateKey
 
 	ctx := context.Background()
+	if restCfg.Account == "" {
+		acct, err := envloader.ResolveAccount(ctx, apiKeyID, privateKey, edge)
+		if err != nil {
+			log.Fatal(err)
+		}
+		cfg.Account = acct
+		restCfg.Account = acct
+	}
 	mark, tick, err := liveMark(ctx, restCfg, 0)
 	if err != nil {
 		log.Fatal(err)

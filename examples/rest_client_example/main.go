@@ -32,25 +32,31 @@ func main() {
 
 	apiKeyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
 	privateKey := envloader.PrivateKey()
-	account := envloader.First("GODARK_ACCOUNT", "GDX_ACCOUNT")
-	if apiKeyID == "" || privateKey == "" || account == "" {
-		log.Fatal("Set GODARK_API_KEY_ID, GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH), and GODARK_ACCOUNT (localnet: " + godark.LocalnetAccount + ")")
+	if apiKeyID == "" || privateKey == "" {
+		log.Fatal("Set GODARK_API_KEY_ID and GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH)")
+	}
+	base := envloader.HTTPOrigin(envloader.First(
+		"GODARK_REST_URL", "GDX_REST_URL", "GODARK_EDGE_URL", "GDX_EDGE_URL",
+	))
+	if base == "" {
+		base = "https://api.godark-dex.com"
+	}
+	ctx := context.Background()
+	account, err := envloader.ResolveAccount(ctx, apiKeyID, privateKey, base)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	cfg := godark.RestClientConfig{
 		APIKeyID:   apiKeyID,
 		PrivateKey: privateKey,
 		Account:    account,
-		BaseURL: envloader.HTTPOrigin(envloader.First(
-			"GODARK_REST_URL", "GDX_REST_URL", "GODARK_EDGE_URL", "GDX_EDGE_URL",
-		)),
+		BaseURL:    base,
 	}
 	client, err := godark.NewRestClient(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
-
-	ctx := context.Background()
 
 	// Public market-data GETs — Connect not required.
 	rates, err := client.GetFundingRates(ctx)

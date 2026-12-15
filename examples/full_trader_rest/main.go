@@ -39,14 +39,18 @@ func main() {
 		"GODARK_REST_URL", "GDX_REST_URL", "GODARK_EDGE_URL", "GDX_EDGE_URL",
 	))
 	if base == "" {
-		log.Fatal("Set GODARK_EDGE_URL or GDX_EDGE_URL (or GODARK_REST_URL / GDX_REST_URL)")
+		base = "https://api.godark-dex.com"
 	}
 
 	keyID := envloader.First("GODARK_API_KEY_ID", "GDX_API_KEY_ID")
 	privateKey := envloader.PrivateKey()
-	account := envloader.First("GODARK_ACCOUNT", "GDX_ACCOUNT")
-	if keyID == "" || privateKey == "" || account == "" {
-		log.Fatal("Set GODARK_API_KEY_ID, GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH), and GODARK_ACCOUNT (localnet: " + godark.LocalnetAccount + ")")
+	if keyID == "" || privateKey == "" {
+		log.Fatal("Set GODARK_API_KEY_ID and GODARK_PRIVATE_KEY (or GODARK_PRIVATE_KEY_PATH)")
+	}
+	ctx := context.Background()
+	account, err := envloader.ResolveAccount(ctx, keyID, privateKey, base)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	cfg := godark.RestClientConfig{
@@ -61,7 +65,6 @@ func main() {
 		log.Fatal(err)
 	}
 
-	ctx := context.Background()
 	if err := client.Connect(ctx); err != nil {
 		log.Fatal(err)
 	}
