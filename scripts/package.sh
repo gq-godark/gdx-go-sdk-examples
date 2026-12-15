@@ -8,7 +8,7 @@
 #        - If $UPSTREAM_SRC is set, use that directory (CI / explicit local
 #          checkout).
 #        - Else if a sibling ../gdx-go-sdk exists, use that.
-#        - Else clone godark/gdx-go-sdk@<pinned-ref> from GitLab into a temp dir.
+#        - Else clone gq-godark/gdx-go-sdk@<pinned-ref> from GitLab into a temp dir.
 #   3. Verifies the resolved upstream is at exactly the pinned ref.
 #   4. Parity check: vendored sdk/ must match $UPSTREAM_SRC for every Go
 #      source file the bundle ships (excluding *_test.go, .git/, .github/,
@@ -50,8 +50,8 @@
 #   UPSTREAM_SRC=/path/to/gdx-go-sdk bash scripts/package.sh
 set -euo pipefail
 
-UPSTREAM_REPO="godark/gdx-go-sdk"
-UPSTREAM_URL="${UPSTREAM_URL:-https://gitlab.prod-env.goquant.io/${UPSTREAM_REPO}.git}"
+UPSTREAM_REPO="gq-godark/gdx-go-sdk"
+UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/${UPSTREAM_REPO}.git}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -191,7 +191,7 @@ cp "${REPO_ROOT}/go.sum"                      "$DEST/go.sum"
 
 # Example sources — rewrite the examples module import path for recipients.
 rewrite_example() {
-  sed 's|gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/examples|godark-examples/examples|g' \
+  sed 's|github.com/gq-godark/gdx-go-sdk-examples/examples|godark-examples/examples|g' \
     "$1" > "$2"
 }
 rewrite_example "${REPO_ROOT}/examples/quickstart/main.go" \
@@ -294,7 +294,7 @@ echo "bundle-shape assertion: PASSED"
 
 # Must NOT leak internal repo names or maintainer markers into recipient docs.
 # The public module path is the one allowed mention of this repository.
-SDK_MODULE_PATH="gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk"
+SDK_MODULE_PATH="github.com/gq-godark/gdx-go-sdk"
 if unzip -p "$ARCHIVE" \
     "${DIST_NAME}/README.md" \
     "${DIST_NAME}/SDK_REFERENCE.md" \

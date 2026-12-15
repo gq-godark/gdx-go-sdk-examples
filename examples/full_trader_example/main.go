@@ -34,8 +34,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/examples/internal/envloader"
-	godark "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk"
+	"github.com/gq-godark/gdx-go-sdk-examples/examples/internal/envloader"
+	godark "github.com/gq-godark/gdx-go-sdk"
 )
 
 const (

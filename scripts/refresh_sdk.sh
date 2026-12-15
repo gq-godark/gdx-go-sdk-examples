@@ -56,7 +56,7 @@ rm -rf "$DEST"
 mkdir -p "$DEST"
 
 # Copy SDK source. The goal is to vendor *only* what is needed to import
-# `gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk` and compile
+# `github.com/gq-godark/gdx-go-sdk` and compile
 # against it from inside the bundle -- the Go-idiomatic equivalent of a .whl / .a artifact. Concretely:
 #
 # Drop repo-level cruft (not part of the importable package):

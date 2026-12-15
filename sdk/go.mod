@@ -1,4 +1,4 @@
-module gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk
+module github.com/gq-godark/gdx-go-sdk
 
 go 1.22.0
 

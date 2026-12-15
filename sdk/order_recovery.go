@@ -13,9 +13,9 @@ import (
 	"syscall"
 	"time"
 
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/rest"
-	"gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/internal/transport"
-	commonpb "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk/proto/gdx/common/v1"
+	"github.com/gq-godark/gdx-go-sdk/internal/rest"
+	"github.com/gq-godark/gdx-go-sdk/internal/transport"
+	commonpb "github.com/gq-godark/gdx-go-sdk/proto/gdx/common/v1"
 )
 
 const (

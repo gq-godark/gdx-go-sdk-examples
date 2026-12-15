@@ -81,7 +81,7 @@ The bundled `go.mod` resolves `godark` from `./sdk`.
 Fetch the SDK as a normal Go module:
 
 ```bash
-go get gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk@latest
+go get github.com/gq-godark/gdx-go-sdk@latest
 ```
 
 To build offline from this bundle instead, point your `go.mod` at the
@@ -93,9 +93,9 @@ module github.com/your-org/your-mm-bot
 
 go 1.22
 
-require gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk v0.2.0
+require github.com/gq-godark/gdx-go-sdk v0.2.0
 
-replace gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk => ./vendor/godark/sdk
+replace github.com/gq-godark/gdx-go-sdk => ./vendor/godark/sdk
 ```
 
 (Or copy `sdk/` into your own project and reference it as
@@ -125,7 +125,7 @@ import (
     "os"
     "time"
 
-    godark "gitlab.prod-env.goquant.io/godark/gdx-go-sdk-examples/sdk"
+    godark "github.com/gq-godark/gdx-go-sdk"
 )
 
 func main() {
