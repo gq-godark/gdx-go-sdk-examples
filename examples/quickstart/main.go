@@ -46,9 +46,12 @@ func main() {
 
 	legacyKey := envloader.First("GODARK_API_KEY", "GDX_API_KEY")
 	edge := envloader.First("GODARK_EDGE_URL", "GDX_EDGE_URL")
+	if edge == "" {
+		edge = godark.EnvironmentDevnet.EdgeBaseURL()
+	}
 
 	cfg := godark.ClientConfig{
-		Environment: godark.EnvironmentTestnet,
+		Environment: godark.EnvironmentDevnet,
 		BaseURL:     envloader.WSOrigin(edge),
 		Account:     envloader.First("GODARK_ACCOUNT", "GDX_ACCOUNT"),
 	}
@@ -73,6 +76,14 @@ func main() {
 	}
 
 	ctx := context.Background()
+	if restCfg.Account == "" && cfg.APIKeyID != "" && cfg.PrivateKey != "" {
+		acct, err := envloader.ResolveAccount(ctx, cfg.APIKeyID, cfg.PrivateKey, edge)
+		if err != nil {
+			log.Fatal(err)
+		}
+		cfg.Account = acct
+		restCfg.Account = acct
+	}
 	mark, tick, err := liveMark(ctx, restCfg, 0)
 	if err != nil {
 		log.Fatal(err)
@@ -125,25 +136,6 @@ func run(ctx context.Context, client *godark.GodarkClient, cfg godark.ClientConf
 		return 1
 	}
 	fmt.Printf("Place OK -- order_id=%s (post-only limit SELL @ %s)\n", ack.OrderID, sellPx)
-	recovered, err := godark.NewClient(cfg)
-	if err != nil {
-		envloader.PrintOrderError("recover client", err)
-		_, _ = client.CancelOrder(ctx, ack.OrderID, symbol)
-		return 1
-	}
-	if err := recovered.Connect(ctx); err != nil {
-		envloader.PrintOrderError("recover connect", err)
-		_, _ = client.CancelOrder(ctx, ack.OrderID, symbol)
-		return 1
-	}
-	row, err := recovered.GetOrderByClientID(ctx, clientOrderID)
-	_ = recovered.Disconnect()
-	if err != nil || row.OrderID != ack.OrderID {
-		envloader.PrintOrderError("GetOrderByClientID", err)
-		_, _ = client.CancelOrder(ctx, ack.OrderID, symbol)
-		return 1
-	}
-	fmt.Printf("recovered order_id=%s via client_order_id=%s\n", row.OrderID, clientOrderID)
 	placedAt := time.Now()
 
 	if wait := cancelWait - time.Since(placedAt); wait > 0 {

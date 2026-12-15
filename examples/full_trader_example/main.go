@@ -67,7 +67,7 @@ func main() {
 	edge := envloader.First("GODARK_EDGE_URL", "GDX_EDGE_URL")
 	wsURL := envloader.WSOrigin(edge)
 	if wsURL == "" {
-		wsURL = godark.EnvironmentTestnet.EdgeBaseURL()
+		wsURL = godark.EnvironmentDevnet.EdgeBaseURL()
 	}
 	fmt.Printf("Endpoint: ws=%s\n", wsURL)
 
@@ -78,7 +78,7 @@ func main() {
 	headers.Set("X-Trader-Tag", "go-full-trader-demo")
 
 	cfg := godark.ClientConfig{
-		Environment: godark.EnvironmentTestnet,
+		Environment: godark.EnvironmentDevnet,
 		BaseURL:     envloader.WSOrigin(edge),
 		Account:     envloader.First("GODARK_ACCOUNT", "GDX_ACCOUNT"),
 		Transport: godark.TransportConfig{
