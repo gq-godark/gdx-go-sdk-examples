@@ -1,5 +1,7 @@
 # gdx-go-sdk-examples
 
+> **Latest Releases (`2026-12-15` — `v0.2.0-devnet` & `v0.2.0-testnet`):** For **GoDark DevNet** (`https://app.devnet.godark-dex.com`), clone `-b v0.2.0-devnet` or download the standalone `.zip` from [`v0.2.0-devnet`](https://github.com/gq-godark/gdx-go-sdk-examples/releases/tag/v0.2.0-devnet). For **GoDark TestNet** (`https://app.godark-dex.com`), clone `-b v0.2.0-testnet` or download from [`v0.2.0-testnet`](https://github.com/gq-godark/gdx-go-sdk-examples/releases/tag/v0.2.0-testnet). See [`CHANGELOG.md`](./CHANGELOG.md) for release notes.
+
 Self-contained darkpool trading examples for the GoDark Go SDK.
 
 This repository is the **maintainer-grade** view: it builds the distribution
